@@ -1332,10 +1332,11 @@ overlapping signals that suggest you need this, and **fixing the `.dbc` is still
 the better answer**; this is for the file you have rather than the file you want.
 
 **One press, one frame.** Everything in a box is one message under one selector
-code, so it is one request and one frame. Within it the values are queued back
+code, so it is one request and one frame. Within it the values are applied back
 to back with every one but the last held: each writes into the frame under
-construction and only the last transmits, and the queue is drained by a single
-task, so nothing can slip in and split it. `ABS_Cmd` with six opcodes is six
+construction and only the last puts anything on the transmit queue. The whole
+group is assembled in the task that received the press, before the CAN task
+sees any of it, so nothing can slip in and split it. `ABS_Cmd` with six opcodes is six
 boxes and six buttons, and each press puts one frame on the bus.
 
 **What you type stays typed.** The Send tab redraws whenever anything changes —
@@ -1429,11 +1430,77 @@ obvious alternative and was not taken: against a node that never acknowledges,
 each attempt waits the full 20 ms, so six of them hold the receive path for
 120 ms — while a later pass costs nothing at all.
 
-A send runs in the CAN task, so it is time away from receiving. The receive
-buffers are emptied while the controller works on the frame, after every lost
-attempt, and after the send is logged. The last two were missing before
-v2.0.2: on a bench bus at 350 frames/s, 220 sends that lost every attempt cost
-69 received frames in 10 minutes. With them, 117 such sends cost none.
+#### The send runs in the CAN task; the *building* does not
+
+Transmitting has to happen in the CAN task — it is the only task that touches
+either chip select, and a web handler reaching in would interleave a transmit
+with a receive burst on the same chip. So a send is time away from receiving,
+and the receive buffers are emptied while the controller works on the frame,
+after every lost attempt, and after the send is recorded. The last two were
+missing before v2.0.2: on a bench bus at 350 frames/s, 220 sends that lost
+every attempt cost 69 received frames in 10 minutes. With them, 117 such sends
+cost none.
+
+Owning the chip select is a reason to transmit there. It is not a reason to
+**build** the frame there, and until v2.0.3 the firmware did. Turning a
+setpoint into bytes means reading the frame map, recovering the message's other
+signals and inserting bits — 318 µs on average and 891 µs at worst, measured
+over 3 044 sends, with nothing emptying the controllers for the duration. Inside
+a sensor burst frames land every ~0.5 ms and two receive buffers are full in
+about 1 ms, so that window cost roughly one received frame every other Send.
+
+What identified it was the comparison the Send tab makes possible for free: a
+**one-off** send, typed in as raw bytes, has nothing to build. Alternating the
+two kinds 0.2 s apart inside one recording — so both saw the same bus in the
+same minute — v2.0.2 lost 553 frames next to 1 281 dashboard sends and **0**
+next to 1 281 one-off sends.
+
+Since v2.0.3 the request arrives at the CAN task with its frame already built,
+by whichever task asked for it. Cyclic repeats are built and queued from
+`loop()` for the same reason. The CAN task drains, transmits, records and
+requeues a lost arbitration, and does nothing else — so a dashboard Send now
+costs exactly what a one-off send costs.
+
+#### Queueing a send has to wake the CAN task
+
+Moving the work out revealed a second problem worth writing down, because
+anyone making the same change will hit it.
+
+The CAN task sleeps on a notification the receive interrupt sends it. On a bus
+whose traffic arrives in bursts, that means its passes happen *during* the
+bursts — and a send queued from `loop()` in the quiet gap between them sat
+there until the next burst woke the task, then went out against every sensor
+frame arbitrating at once. It was, reliably, the worst moment in the cycle.
+
+Measured with a repeat whose period walks the whole bus cycle, over ten
+minutes: **2 124 sends failed, against 51 before the change.** So queueing a
+request now wakes the task, and the frame leaves inside the gap it was queued
+in. A retry put back for a later pass deliberately does *not* wake it — the
+point of a later pass is to let the burst that won arbitration finish.
+
+| 93 ms repeat + a Send every 0.2 s, 10 min | repeats delivered | failed sends | frames lost |
+|---|---:|---:|---:|
+| v2.0.2 | 6 352 | 51 | 290 |
+| v2.0.3 without the wake | 4 292 | 2 124 | 0 |
+| v2.0.3 | 6 264 | 125 | 0 |
+
+The remaining failures are ordinary arbitration loss: a low-priority
+identifier, a bus at 365 frames/s, and one-shot mode, which reports rather than
+retries in hardware. They are counted and shown.
+
+#### Choosing a cyclic period
+
+**A cyclic period that is a multiple of the bus's own cycle time is
+phase-locked.** Every repeat is then attempted at the same point in that cycle,
+so whether it wins arbitration is decided once — by whatever phase the logger
+happened to start at — and then repeated thousands of times. Four ten-minute
+runs with a 100 ms repeat against a 20 ms sensor cycle missed 17, 103, 217 and
+335 periods on the same hardware, purely by starting at different moments.
+
+If repeats are being refused and the period divides evenly into the traffic's
+cycle, change the period first: 93 ms instead of 100 ms samples every phase and
+behaves predictably.
+
 The answer comes back as one of:
 
 | | |

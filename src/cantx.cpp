@@ -9,30 +9,30 @@
 TxState g_tx;
 
 /* One queued request. Small and flat so it can go through a FreeRTOS queue by
- * value - nothing here points at anything that could be freed underneath it. */
+ * value - nothing here points at anything that could be freed underneath it.
+ *
+ * It carries the FINISHED FRAME. Whoever asked for the send built it, in their
+ * own task, before it ever reached this queue; the CAN task receives bytes to
+ * put on the wire and has nothing left to work out. That is not a
+ * micro-optimisation, it is the difference between a Send costing a received
+ * frame and costing nothing - see the note at the top of cantx.h.
+ *
+ * It also makes a retry trivially correct. A grouped or multiplexed command is
+ * assembled from values held in s_pending, and that buffer is consumed when
+ * the frame is finished; a second build would put the selector on the wire
+ * with a zeroed payload, which is a valid-looking command carrying wrong
+ * values. With the frame already here, a later pass sends exactly what the
+ * first one tried to send. */
 struct TxRequest {
   uint32_t ticket;
   uint8_t  tries;        /* passes of the CAN task this one has cost already */
   uint8_t  noRetry;      /* 1 = never put back, whatever happens            */
-
-  /* A retry carries the frame that was already built rather than building it
-   * again. Rebuilding is not equivalent: a grouped or multiplexed command is
-   * assembled from values held in s_pending, and that buffer is consumed when
-   * the frame is sent - a second build would put the selector on the wire with
-   * a zeroed payload, which is a valid-looking command carrying wrong values. */
-  uint8_t  built;        /* 1 = frame, applied and clamped below are valid   */
-  uint8_t  clamped;
-  float    applied;
-  CanFrame frame;
-
-  uint8_t  cmd;          /* index into g_dash.tx, or 0xFF for a raw frame */
-  uint8_t  bus;          /* which controller sends it: 0 = CAN1, 1 = CAN2  */
-  uint8_t  hold;         /* 1 = write into the frame but do not send it yet */
-  float    value;
-  uint32_t id;
-  uint8_t  ext;
-  uint8_t  len;
-  uint8_t  data[8];
+  uint8_t  cmd;          /* index into g_dash.tx, or 0xFF for a raw frame   */
+  uint8_t  bus;          /* which controller sends it: 0 = CAN1, 1 = CAN2   */
+  uint8_t  clamped;      /* the value did not fit and was brought in range  */
+  float    value;        /* what was asked for, for the outcome             */
+  float    applied;      /* what the bits could actually represent          */
+  CanFrame frame;        /* ready to transmit, byte for byte                */
 };
 
 /* One frame under construction.
@@ -43,9 +43,12 @@ struct TxRequest {
  * arrives as opcode zero and is discarded. The same is true, less obviously,
  * of any frame whose signals are read as a set.
  *
- * So a group of values is queued as several requests, each writing into this
- * buffer, and only the last one transmits. The queue is FIFO and drained by
- * one task, so the group cannot be split by anything else in between. */
+ * So a group of values is assembled here as the requests arrive, and only the
+ * last member puts anything on the transmit queue. Everything that touches
+ * this buffer - the dashboard's Send handler and the cyclic repeats - runs in
+ * the loop task, which is also the task the web server is serviced from, so
+ * the group is assembled start to finish with nothing able to interleave. The
+ * CAN task never sees it. */
 struct TxPending {
   int16_t  msg;          /* index into that bus's map, -1 = nothing in progress */
   int16_t  mux;          /* the selector code the frame carries, -1 = none    */
@@ -64,6 +67,14 @@ static TxPending s_pending[CAN_BUSES] = {
 
 static QueueHandle_t s_queue  = nullptr;
 static uint32_t      s_ticket = 0;
+
+static void (*s_wakeHook)(void *) = nullptr;
+static void  *s_wakeCtx           = nullptr;
+
+void txSetWakeHook(void (*hook)(void *), void *ctx) {
+  s_wakeHook = hook;
+  s_wakeCtx  = ctx;
+}
 
 #define TX_RAW_CMD 0xFF
 
@@ -154,97 +165,12 @@ void txArm(bool on, const char *who) {
 }
 
 /* ==========================================================================
- *  Requests
- * ======================================================================== */
-static uint32_t enqueue(const TxRequest &r) {
-  if (!s_queue) return refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
-  if (xQueueSend(s_queue, &r, 0) != pdTRUE) {
-    return refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
-  }
-  return r.ticket;
-}
-
-uint32_t txSendCommand(uint8_t cmdIndex, float value) {
-  return txSendPart(cmdIndex, value, false);
-}
-
-uint32_t txSendPart(uint8_t cmdIndex, float value, bool hold) {
-  if (cmdIndex >= TX_MAX_COMMANDS || !txCommandUsed(g_dash.tx[cmdIndex])) {
-    return refuse(cmdIndex, 0, value, TXS_UNKNOWN_COMMAND);
-  }
-  const TxCommand &c = g_dash.tx[cmdIndex];
-  const uint8_t bus = (c.bus < CAN_BUSES) ? c.bus : 0;
-
-  if (!txArmed()) return refuse(cmdIndex, bus, value, TXS_NOT_ARMED);
-  if (c.kind == TXK_SIGNAL && c.sig < 0) {
-    return refuse(cmdIndex, bus, value, TXS_NO_SIGNAL);
-  }
-
-  /* Refuse rather than clamp. The slider already stops at the limits, so a
-   * value outside them arrived by some other route - a stale bookmark, a
-   * hand-written request - and quietly moving it somewhere else is how an
-   * operator ends up believing they set something they did not. */
-  if (c.kind == TXK_SIGNAL && c.hi > c.lo &&
-      (value < c.lo - 1e-6f || value > c.hi + 1e-6f)) {
-    return refuse(cmdIndex, bus, value, TXS_OUT_OF_RANGE);
-  }
-
-  TxRequest r;
-  memset(&r, 0, sizeof(r));
-  r.ticket = ++s_ticket;
-  r.cmd    = cmdIndex;
-  r.bus    = bus;
-  r.value  = value;
-  r.hold   = hold ? 1 : 0;
-  return enqueue(r);
-}
-
-uint32_t txSendRaw(uint8_t bus, uint32_t id, bool ext, const uint8_t *data,
-                   uint8_t len) {
-  if (bus >= CAN_BUSES) return refuse(TX_RAW_CMD, 0, 0.0f, TXS_BAD_FRAME);
-  if (!txArmed()) return refuse(TX_RAW_CMD, bus, 0.0f, TXS_NOT_ARMED);
-  if (len > 8)    return refuse(TX_RAW_CMD, bus, 0.0f, TXS_BAD_FRAME);
-
-  TxRequest r;
-  memset(&r, 0, sizeof(r));
-  r.ticket = ++s_ticket;
-  r.cmd    = TX_RAW_CMD;
-  r.bus    = bus;
-  r.id     = id;
-  r.ext    = ext ? 1 : 0;
-  r.len    = len;
-  if (data && len) memcpy(r.data, data, len);
-  return enqueue(r);
-}
-
-void txSetCyclic(uint8_t cmdIndex, bool on, float value) {
-  if (cmdIndex >= TX_MAX_COMMANDS) return;
-  const uint32_t bit = 1UL << cmdIndex;
-
-  if (!on) {
-    g_tx.cyclicOn &= ~bit;
-    LOG_FILE(LVL_INFO, "cyclic send stopped: %s", g_dash.tx[cmdIndex].label);
-    return;
-  }
-  if (!txCommandUsed(g_dash.tx[cmdIndex]) || !g_dash.tx[cmdIndex].cyclicMs) return;
-  if (!txArmed()) {
-    (void)refuse(cmdIndex, g_dash.tx[cmdIndex].bus, value, TXS_NOT_ARMED);
-    return;
-  }
-
-  g_tx.cyclicValue[cmdIndex]  = value;
-  g_tx.cyclicNextMs[cmdIndex] = millis();       /* first one goes out now */
-  g_tx.cyclicOn |= bit;
-  LOG_LIVE(LVL_WARN, "cyclic send started: %s every %u ms",
-           g_dash.tx[cmdIndex].label, (unsigned)g_dash.tx[cmdIndex].cyclicMs);
-}
-
-bool txCyclicOn(uint8_t cmdIndex) {
-  return cmdIndex < TX_MAX_COMMANDS && (g_tx.cyclicOn & (1UL << cmdIndex));
-}
-
-/* ==========================================================================
- *  Doing it - all of this runs in the CAN task
+ *  Requests - and the frames they carry
+ *
+ *  Everything in this section runs in the task that ASKED for the send: the
+ *  loop task, which is where the web server is serviced from and where cyclic
+ *  repeats come due. A few hundred microseconds spent here cost nothing. The
+ *  same work in the CAN task costs received frames.
  * ======================================================================== */
 
 /* Builds the payload for a setpoint.
@@ -337,11 +263,177 @@ static bool buildSignalFrame(const TxCommand &c, uint8_t bus, float value,
   return true;
 }
 
+/* A group that will never be completed - the next member was refused, or the
+ * gate shut under it. Dropped rather than left behind, or its bytes would turn
+ * up inside the next frame built for the same message. */
+static void dropGroups() {
+  for (uint8_t b = 0; b < CAN_BUSES; b++) { s_pending[b].msg = -1; s_pending[b].mux = -1; }
+}
+
+static uint32_t enqueue(const TxRequest &r) {
+  if (!s_queue) return refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
+  if (xQueueSend(s_queue, &r, 0) != pdTRUE) {
+    return refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
+  }
+  /* Wake the CAN task NOW rather than letting the next arriving frame do it -
+   * see the note on txSetWakeHook in cantx.h. This is the difference between
+   * transmitting in the quiet gap and transmitting into the next burst. */
+  if (s_wakeHook) s_wakeHook(s_wakeCtx);
+  return r.ticket;
+}
+
+uint32_t txSendCommand(uint8_t cmdIndex, float value) {
+  return txSendPart(cmdIndex, value, false);
+}
+
+uint32_t txSendPart(uint8_t cmdIndex, float value, bool hold) {
+  if (cmdIndex >= TX_MAX_COMMANDS || !txCommandUsed(g_dash.tx[cmdIndex])) {
+    dropGroups();
+    return refuse(cmdIndex, 0, value, TXS_UNKNOWN_COMMAND);
+  }
+  const TxCommand &c = g_dash.tx[cmdIndex];
+  const uint8_t bus = (c.bus < CAN_BUSES) ? c.bus : 0;
+
+  if (!txArmed()) { dropGroups(); return refuse(cmdIndex, bus, value, TXS_NOT_ARMED); }
+  if (c.kind == TXK_SIGNAL && c.sig < 0) {
+    dropGroups();
+    return refuse(cmdIndex, bus, value, TXS_NO_SIGNAL);
+  }
+
+  /* Refuse rather than clamp. The slider already stops at the limits, so a
+   * value outside them arrived by some other route - a stale bookmark, a
+   * hand-written request - and quietly moving it somewhere else is how an
+   * operator ends up believing they set something they did not. */
+  if (c.kind == TXK_SIGNAL && c.hi > c.lo &&
+      (value < c.lo - 1e-6f || value > c.hi + 1e-6f)) {
+    dropGroups();
+    return refuse(cmdIndex, bus, value, TXS_OUT_OF_RANGE);
+  }
+
+  CanFrame f;
+  uint8_t  status  = TXS_OK;
+  float    applied = value;
+  bool     clamped = false;
+
+  if (c.kind == TXK_RAW) {
+    memset(&f, 0, sizeof(f));
+    f.id  = c.id;
+    f.ext = c.ext;
+    f.len = c.len;
+    f.tx  = 1;
+    f.bus = bus;
+    memcpy(f.data, c.data, 8);
+  } else if (!buildSignalFrame(c, bus, value, f, status, applied, clamped)) {
+    dropGroups();
+    return refuse(cmdIndex, bus, value, status);
+  }
+
+  /* Hold the frame for the next member of the group. Nothing is queued yet -
+   * a half-written command frame is worse than none - but the ticket is
+   * answered now, with what this member put in the frame, so the page can show
+   * every member of the group rather than only the one that sent it. */
+  if (hold && c.kind == TXK_SIGNAL) {
+    TxPending &pend = s_pending[bus];
+    pend.msg = c.msg;
+    /* The code this frame is being built under, by the same rule the frame
+     * itself was built by: the map's own, else the manual override's. */
+    pend.mux = g_dbc[bus].sig[c.sig].muxValue;
+    if (pend.mux < 0 && txOverrideSelector(c, g_dbc[bus]) >= 0) {
+      pend.mux = c.muxCode;
+    }
+    pend.len = f.len;
+    memcpy(pend.data, f.data, 8);
+
+    TxOutcome o;
+    memset(&o, 0, sizeof(o));
+    o.ticket  = ++s_ticket;
+    o.ms      = millis();
+    o.status  = TXS_PENDING;
+    o.cmd     = cmdIndex;
+    o.bus     = bus;
+    o.requested = value;
+    o.id      = f.id;
+    o.ext     = f.ext;
+    o.len     = f.len;
+    o.applied = applied;
+    o.clamped = clamped ? 1 : 0;
+    memcpy(o.data, f.data, 8);
+    record(o);
+    return o.ticket;
+  }
+
+  s_pending[bus].msg = -1;         /* this frame is complete */
+  s_pending[bus].mux = -1;
+
+  TxRequest r;
+  memset(&r, 0, sizeof(r));
+  r.ticket  = ++s_ticket;
+  r.cmd     = cmdIndex;
+  r.bus     = bus;
+  r.value   = value;
+  r.applied = applied;
+  r.clamped = clamped ? 1 : 0;
+  r.frame   = f;
+  return enqueue(r);
+}
+
+uint32_t txSendRaw(uint8_t bus, uint32_t id, bool ext, const uint8_t *data,
+                   uint8_t len) {
+  if (bus >= CAN_BUSES) return refuse(TX_RAW_CMD, 0, 0.0f, TXS_BAD_FRAME);
+  if (!txArmed()) return refuse(TX_RAW_CMD, bus, 0.0f, TXS_NOT_ARMED);
+  if (len > 8)    return refuse(TX_RAW_CMD, bus, 0.0f, TXS_BAD_FRAME);
+
+  TxRequest r;
+  memset(&r, 0, sizeof(r));
+  r.ticket    = ++s_ticket;
+  r.cmd       = TX_RAW_CMD;
+  r.bus       = bus;
+  r.frame.id  = id;
+  r.frame.ext = ext ? 1 : 0;
+  r.frame.len = len;
+  r.frame.tx  = 1;
+  r.frame.bus = bus;
+  if (data && len) memcpy(r.frame.data, data, len);
+  return enqueue(r);
+}
+
+void txSetCyclic(uint8_t cmdIndex, bool on, float value) {
+  if (cmdIndex >= TX_MAX_COMMANDS) return;
+  const uint32_t bit = 1UL << cmdIndex;
+
+  if (!on) {
+    g_tx.cyclicOn &= ~bit;
+    LOG_FILE(LVL_INFO, "cyclic send stopped: %s", g_dash.tx[cmdIndex].label);
+    return;
+  }
+  if (!txCommandUsed(g_dash.tx[cmdIndex]) || !g_dash.tx[cmdIndex].cyclicMs) return;
+  if (!txArmed()) {
+    (void)refuse(cmdIndex, g_dash.tx[cmdIndex].bus, value, TXS_NOT_ARMED);
+    return;
+  }
+
+  g_tx.cyclicValue[cmdIndex]  = value;
+  g_tx.cyclicNextMs[cmdIndex] = millis();       /* first one goes out now */
+  g_tx.cyclicOn |= bit;
+  LOG_LIVE(LVL_WARN, "cyclic send started: %s every %u ms",
+           g_dash.tx[cmdIndex].label, (unsigned)g_dash.tx[cmdIndex].cyclicMs);
+}
+
+bool txCyclicOn(uint8_t cmdIndex) {
+  return cmdIndex < TX_MAX_COMMANDS && (g_tx.cyclicOn & (1UL << cmdIndex));
+}
+
+
+/* ==========================================================================
+ *  Doing it - and ONLY this part runs in the CAN task
+ *
+ *  Drain, transmit, record, requeue. There is deliberately no decision left to
+ *  make here and nothing to look up: the frame arrived finished.
+ * ======================================================================== */
+
 /* True when the caller should put this request back for a later pass: it lost
  * arbitration every attempt and has passes left. */
 static bool perform(MCP2515 &can, uint8_t bus, TxRequest &r) {
-  TxPending &pend = s_pending[bus];
-
   TxOutcome o;
   memset(&o, 0, sizeof(o));
   o.ticket    = r.ticket;
@@ -351,82 +443,22 @@ static bool perform(MCP2515 &can, uint8_t bus, TxRequest &r) {
 
   /* Checked here as well as at the door. A request can sit in the queue while
    * the gate expires, and a cyclic repeat comes through this path with no door
-   * to be checked at. */
+   * to be checked at. This is the gate that actually counts: it is the one in
+   * front of the wire. */
   if (!txArmed()) {
     o.status = TXS_NOT_ARMED;
     o.ms     = millis();
-    pend.msg = -1;      /* an abandoned group leaves nothing behind */
-    pend.mux = -1;
     record(o);
     return false;
   }
 
-  CanFrame f;
-  uint8_t  status  = TXS_OK;
-  float    applied = r.value;
-  bool     clamped = false;
+  CanFrame f = r.frame;
 
-  if (r.built) {
-    /* A pass that already built this one: nothing is rebuilt, and nothing is
-     * taken from the group buffer a second time. */
-    f       = r.frame;
-    applied = r.applied;
-    clamped = r.clamped != 0;
-  } else if (r.cmd == TX_RAW_CMD) {
-    memset(&f, 0, sizeof(f));
-    f.id  = r.id;
-    f.ext = r.ext;
-    f.len = r.len;
-    f.tx  = 1;
-    f.bus = bus;
-    memcpy(f.data, r.data, 8);
-  } else {
-    const TxCommand &c = g_dash.tx[r.cmd];
-    if (c.kind == TXK_RAW) {
-      memset(&f, 0, sizeof(f));
-      f.id  = c.id;
-      f.ext = c.ext;
-      f.len = c.len;
-      f.tx  = 1;
-      f.bus = bus;
-      memcpy(f.data, c.data, 8);
-    } else if (!buildSignalFrame(c, bus, r.value, f, status, applied, clamped)) {
-      o.status = status;
-      o.ms     = millis();
-      pend.msg = -1;
-      pend.mux = -1;
-      record(o);
-      g_tx.failed++;
-      return false;
-    }
-
-    /* Hold the frame for the next member of the group. Nothing goes on the
-     * wire yet - a half-written command frame is worse than none. */
-    if (r.hold && c.kind == TXK_SIGNAL) {
-      pend.msg = c.msg;
-      /* The code this frame is being built under, by the same rule the frame
-       * itself was built by: the map's own, else the manual override's. */
-      pend.mux = g_dbc[bus].sig[c.sig].muxValue;
-      if (pend.mux < 0 && txOverrideSelector(c, g_dbc[bus]) >= 0) {
-        pend.mux = c.muxCode;
-      }
-      pend.len = f.len;
-      memcpy(pend.data, f.data, 8);
-      o.status  = TXS_PENDING;
-      o.ms      = millis();
-      o.id      = f.id;
-      o.ext     = f.ext;
-      o.len     = f.len;
-      o.applied = applied;
-      o.clamped = clamped ? 1 : 0;
-      memcpy(o.data, f.data, 8);
-      record(o);
-      return false;
-    }
-  }
-
-  pend.msg = -1;          /* this frame is complete either way */
-  pend.mux = -1;
+  /* The receive path was drained just before txService() was called, but a
+   * queue holding several requests means the pass before this one ended in the
+   * bookkeeping below. Cheap insurance, and it is the last thing that happens
+   * before the chip select goes down. */
+  MCP2515::serviceBusy();
 
   int16_t tec = 0;
   const MCP2515::TxResult res = can.sendFrame(f, TX_ATTEMPTS, &tec);
@@ -436,8 +468,8 @@ static bool perform(MCP2515 &can, uint8_t bus, TxRequest &r) {
   o.id       = f.id;
   o.ext      = f.ext;
   o.len      = f.len;
-  o.applied  = applied;
-  o.clamped  = clamped ? 1 : 0;
+  o.applied  = r.applied;
+  o.clamped  = r.clamped;
   o.tecDelta = tec;
   memcpy(o.data, f.data, 8);
 
@@ -451,34 +483,27 @@ static bool perform(MCP2515 &can, uint8_t bus, TxRequest &r) {
    * keeps the first one it sees for that ticket, so recording this pass would
    * report a Send that then went out perfectly well as having failed. */
   if (res == MCP2515::TX_ARB_LOST && !r.noRetry && r.tries < TX_RETRY_PASSES) {
-    r.built   = 1;
-    r.frame   = f;
-    r.applied = applied;
-    r.clamped = clamped ? 1 : 0;
     MCP2515::serviceBusy();
     return true;
   }
 
   record(o);
+  MCP2515::serviceBusy();
 
   if (res != MCP2515::TX_OK) {
     g_tx.failed++;
-    LOG_LIVE(LVL_ERROR, "TX CAN%u 0x%lX failed: %s%s", (unsigned)(bus + 1),
-             (unsigned long)f.id, txStatusText(o.status),
-             r.tries ? " (retried on later passes too)" : "");
-    /* A send that lost arbitration every time was made in the middle of a
-     * burst, and the burst is still arriving. Formatting that line took long
-     * enough to overflow the controller: measured on the bench, one failed
-     * send in three cost a frame before this was here. */
-    MCP2515::serviceBusy();
-    return false;
+    return false;              /* txLogService() says so, from loop() */
   }
 
   g_tx.sent++;
 
   /* Into the recording. The controller does not hear its own transmissions, so
    * without this the command would be missing from the very file it was sent
-   * during. Timestamped now, which is when it went on the wire. */
+   * during. Timestamped now, which is when it went on the wire.
+   *
+   * Measured over 3044 sends on the bench, the bookkeeping after the frame
+   * went out averaged 802 us and reached 1471 us - two frames inside a sensor
+   * burst - hence a drain between the steps rather than one at the end. */
   f.esp_us = (uint64_t)esp_timer_get_time();
   if (g_frameQueue) {
     if (xQueueSend(g_frameQueue, &f, 0) != pdTRUE) {
@@ -486,17 +511,59 @@ static bool perform(MCP2515 &can, uint8_t bus, TxRequest &r) {
                          "recording", (unsigned)(bus + 1), (unsigned long)f.id);
     }
   }
+  return false;              /* the log line comes from txLogService() */
+}
 
-  if (r.cmd != TX_RAW_CMD && g_dash.tx[r.cmd].kind == TXK_SIGNAL) {
-    LOG_FILE(LVL_INFO, "TX CAN%u %s = %s%.4g %s (0x%lX)", (unsigned)(bus + 1),
-             g_dash.tx[r.cmd].label, clamped ? "clamped to " : "", (double)applied,
-             g_dash.tx[r.cmd].unit, (unsigned long)f.id);
-  } else {
-    LOG_FILE(LVL_INFO, "TX CAN%u raw 0x%lX, %u bytes", (unsigned)(bus + 1),
-             (unsigned long)f.id, (unsigned)f.len);
+
+/* ---- the log lines, written from loop() and not from the CAN task --------
+ *
+ * A Send used to log from perform(), which runs in the task with the receive
+ * deadline. Formatting and queueing two lines there is hundreds of
+ * microseconds in which nothing empties the controllers, and inside a sensor
+ * burst frames arrive every ~0.5 ms. Measured on the bench with dashboard and
+ * one-off sends alternating every 0.2 s in ONE run, so both saw the same bus:
+ * 1282 dashboard sends cost 357 received frames and 1282 one-off sends cost
+ * none. The dashboard send is the one that carries a label and a value to
+ * format.
+ *
+ * So the CAN task now only records the outcome - a struct copy - and this
+ * walks the same ring from loop(), where a few hundred microseconds cost
+ * nothing at all. */
+static uint32_t s_logged = 0;
+
+void txLogService() {
+  const uint32_t seq = g_tx.ringCount;
+  if (seq == s_logged) return;
+
+  /* The ring is four deep and the loop runs hundreds of times a second, so
+   * falling behind means a burst of Sends, not a stall: say how many were
+   * missed rather than pretending to report them. */
+  if (seq - s_logged > TX_RESULT_RING) {
+    LOG_FILE(LVL_WARN, "%lu send result(s) went past before they could be "
+                       "logged", (unsigned long)(seq - s_logged - TX_RESULT_RING));
+    s_logged = seq - TX_RESULT_RING;
   }
-  MCP2515::serviceBusy();          /* the same reason as the failure above */
-  return false;
+
+  while (s_logged != seq) {
+    const TxOutcome o = g_tx.ring[s_logged % TX_RESULT_RING];
+    s_logged++;
+    if (o.status == TXS_PENDING) continue;      /* a held group member */
+
+    if (o.status != TXS_OK) {
+      LOG_LIVE(LVL_ERROR, "TX CAN%u 0x%lX failed: %s", (unsigned)(o.bus + 1),
+               (unsigned long)o.id, txStatusText(o.status));
+      continue;
+    }
+    if (o.cmd != TX_RAW_CMD && o.cmd < TX_MAX_COMMANDS &&
+        g_dash.tx[o.cmd].kind == TXK_SIGNAL) {
+      LOG_FILE(LVL_INFO, "TX CAN%u %s = %s%.4g %s (0x%lX)", (unsigned)(o.bus + 1),
+               g_dash.tx[o.cmd].label, o.clamped ? "clamped to " : "",
+               (double)o.applied, g_dash.tx[o.cmd].unit, (unsigned long)o.id);
+    } else {
+      LOG_FILE(LVL_INFO, "TX CAN%u raw 0x%lX, %u bytes", (unsigned)(o.bus + 1),
+               (unsigned long)o.id, (unsigned)o.len);
+    }
+  }
 }
 
 void txBegin() {
@@ -512,6 +579,8 @@ void txBegin() {
  * whole reason it is a FIFO - so a request for the other bus is set aside and
  * put back rather than performed out of order or dropped. At most TX_QUEUE_LEN
  * of them can exist, so this is bounded by the queue it came from. */
+/* Note that this does NOT wake the task, and enqueue() is not used: the whole
+ * point of a later pass is to let the burst that won arbitration finish. */
 static void requeueOthers(TxRequest *held, uint8_t n) {
   for (uint8_t i = 0; i < n; i++) {
     if (xQueueSend(s_queue, &held[i], 0) != pdTRUE) {
@@ -521,45 +590,58 @@ static void requeueOthers(TxRequest *held, uint8_t n) {
 }
 
 void txService(MCP2515 &can, uint8_t bus) {
-  if (bus >= CAN_BUSES) return;
+  if (bus >= CAN_BUSES || !s_queue) return;
 
+  TxRequest r;
+  TxRequest held[TX_QUEUE_LEN];
+  uint8_t   nHeld = 0;
+
+  while (xQueueReceive(s_queue, &r, 0) == pdTRUE) {
+    if (r.bus == bus) {
+      /* Held, not requeued here: the queue is drained in this loop, so a
+       * request put straight back would be picked up again in the same pass
+       * and lose to the same burst. requeueOthers() runs after the loop. */
+      if (perform(can, bus, r)) {
+        if (nHeld < TX_QUEUE_LEN) {
+          r.tries++;
+          held[nHeld++] = r;
+        } else {
+          /* Nowhere to put it back. Reported rather than dropped: a Send that
+           * simply disappears is worse than one that says it failed. */
+          (void)refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
+        }
+      }
+    } else if (nHeld < TX_QUEUE_LEN) {
+      held[nHeld++] = r;
+    } else {
+      (void)refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
+    }
+  }
+  requeueOthers(held, nHeld);
+}
+
+/* ==========================================================================
+ *  Cyclic repeats and the arm gate - from loop(), for the same reason
+ *
+ *  A repeat is a setpoint, so servicing one means BUILDING a frame. Doing that
+ *  in the CAN task is exactly what this refactor removed from the one-shot
+ *  path, and a repeat running at 20 ms would have done it fifty times a second
+ *  rather than once per press. So the schedule is kept here and the finished
+ *  frame goes on the same queue every other send uses.
+ *
+ *  The period does not suffer: loop() runs hundreds of times a second, which
+ *  is far finer than the milliseconds a cyclic period is measured in, and the
+ *  schedule steps from the deadline rather than from now either way.
+ * ======================================================================== */
+void txCyclicService() {
   /* The gate expiring is not a quiet event: a cyclic setpoint stops when it
-   * happens, and the operator needs to know why. Checked on the first bus
-   * only, so two controllers do not each announce the same expiry. */
-  if (bus == 0 && g_tx.armed && !txArmed()) {
+   * happens, and the operator needs to know why. */
+  if (g_tx.armed && !txArmed()) {
     LOG_LIVE(LVL_INFO, "transmit disarmed itself after %lu s idle",
              (unsigned long)(TX_ARM_TIMEOUT_MS / 1000UL));
     g_tx.armed    = 0;
     g_tx.cyclicOn = 0;
-  }
-
-  if (s_queue) {
-    TxRequest r;
-    TxRequest held[TX_QUEUE_LEN];
-    uint8_t   nHeld = 0;
-
-    while (xQueueReceive(s_queue, &r, 0) == pdTRUE) {
-      if (r.bus == bus) {
-        /* Held, not requeued here: the queue is drained in this loop, so a
-         * request put straight back would be picked up again in the same pass
-         * and lose to the same burst. requeueOthers() runs after the loop. */
-        if (perform(can, bus, r)) {
-          if (nHeld < TX_QUEUE_LEN) {
-            r.tries++;
-            held[nHeld++] = r;
-          } else {
-            /* Nowhere to put it back. Reported rather than dropped: a Send
-             * that simply disappears is worse than one that says it failed. */
-            (void)refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
-          }
-        }
-      } else if (nHeld < TX_QUEUE_LEN) {
-        held[nHeld++] = r;
-      } else {
-        (void)refuse(r.cmd, r.bus, r.value, TXS_QUEUE_FULL);
-      }
-    }
-    requeueOthers(held, nHeld);
+    dropGroups();
   }
 
   if (!g_tx.cyclicOn) return;
@@ -570,7 +652,6 @@ void txService(MCP2515 &can, uint8_t bus) {
 
     const TxCommand &c = g_dash.tx[i];
     if (!txCommandUsed(c) || !c.cyclicMs) { g_tx.cyclicOn &= ~(1UL << i); continue; }
-    if (c.bus != bus) continue;          /* the other controller's repeat */
     if ((int32_t)(now - g_tx.cyclicNextMs[i]) < 0) continue;
 
     /* Step the schedule from the deadline, not from now, so a period does not
@@ -580,16 +661,47 @@ void txService(MCP2515 &can, uint8_t bus) {
       g_tx.cyclicNextMs[i] = now + c.cyclicMs;   /* we fell far behind; resync */
     }
 
+    const uint8_t bus = (c.bus < CAN_BUSES) ? c.bus : 0;
+    const float   value = g_tx.cyclicValue[i];
+
+    CanFrame f;
+    uint8_t  status  = TXS_OK;
+    float    applied = value;
+    bool     clamped = false;
+
+    if (c.kind == TXK_RAW) {
+      memset(&f, 0, sizeof(f));
+      f.id  = c.id;
+      f.ext = c.ext;
+      f.len = c.len;
+      f.tx  = 1;
+      f.bus = bus;
+      memcpy(f.data, c.data, 8);
+    } else if (!buildSignalFrame(c, bus, value, f, status, applied, clamped)) {
+      /* A repeat whose signal has gone - the frame map was replaced under it -
+       * stops rather than reporting the same refusal every period. */
+      g_tx.cyclicOn &= ~(1UL << i);
+      (void)refuse(i, bus, value, status);
+      continue;
+    }
+    /* A repeat is never part of a group: it arrives on its own schedule and
+     * would otherwise be able to complete somebody else's half-built frame. */
+    s_pending[bus].msg = -1;
+    s_pending[bus].mux = -1;
+
     TxRequest r;
     memset(&r, 0, sizeof(r));
-    r.ticket = ++s_ticket;
-    r.cmd    = i;
-    r.bus    = bus;
-    r.value  = g_tx.cyclicValue[i];
+    r.ticket  = ++s_ticket;
+    r.cmd     = i;
+    r.bus     = bus;
+    r.value   = value;
+    r.applied = applied;
+    r.clamped = clamped ? 1 : 0;
+    r.frame   = f;
     /* A cyclic repeat is not retried across passes: the next period is along
      * in a few milliseconds and carries the same value. Its own flag, so that
-     * `tries` keeps meaning what it says - the failure line below reads it. */
+     * `tries` keeps meaning what it says. */
     r.noRetry = 1;
-    (void)perform(can, bus, r);
+    (void)enqueue(r);
   }
 }

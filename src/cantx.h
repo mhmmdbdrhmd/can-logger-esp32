@@ -15,6 +15,22 @@
  *      up once a week and is never reproducible. So a Send becomes a request
  *      in a queue, and the CAN task performs it between drains.
  *
+ *      WHAT THE CAN TASK MUST NOT DO, THOUGH, IS BUILD THE FRAME. Owning the
+ *      chip select is a reason to transmit there; it is not a reason to encode
+ *      a signal there. Assembling a setpoint means reading the frame map,
+ *      recovering the message's other bytes and inserting bits - measured on
+ *      the bench at 318 us on average and 891 us at worst, all of it time in
+ *      which nothing is emptying the receive buffers. Inside a sensor burst
+ *      frames arrive every ~0.5 ms and two buffers are full in about 1 ms, so
+ *      that window cost about one received frame every twenty Sends. A one-off
+ *      raw Send, which has nothing to build, cost none at all - which is what
+ *      identified the build as the cause.
+ *
+ *      So a request reaches the queue with its frame ALREADY BUILT, by the
+ *      task that asked for it, where a few hundred microseconds cost nothing.
+ *      The CAN task drains, transmits, records the outcome and requeues a lost
+ *      arbitration. Nothing else.
+ *
  *   2. THE ANSWER TAKES LONGER THAN AN HTTP HANDLER SHOULD. Waiting for the
  *      controller to finish with a frame is milliseconds, and the browser
  *      wants to know whether it was acknowledged. So a Send returns a ticket
@@ -104,6 +120,20 @@ extern TxState g_tx;
 /* Creates the request queue. Call from setup(), before the CAN task starts. */
 void txBegin();
 
+/* What to call when a request has been put on the queue.
+ *
+ * The CAN task sleeps until a frame arrives, so on a bus whose traffic comes in
+ * bursts its passes happen DURING those bursts - and a send queued in the quiet
+ * gap between them would sit there until the next burst woke the task, then go
+ * out against seven sensor frames arbitrating at once. Measured: a 93 ms cyclic
+ * repeat failed 2124 times in ten minutes that way, against 51 when the CAN
+ * task serviced the repeat itself.
+ *
+ * So the queue wakes the task, and the frame leaves inside the gap it was
+ * queued in. A hook rather than a task handle because cantx.cpp has no business
+ * knowing there is a task; app.cpp owns that. */
+void txSetWakeHook(void (*hook)(void *), void *ctx);
+
 /* ---- the arm gate ------------------------------------------------------- */
 void     txArm(bool on, const char *who);
 bool     txArmed();
@@ -130,13 +160,24 @@ void txSetCyclic(uint8_t cmdIndex, bool on, float value);
 bool txCyclicOn(uint8_t cmdIndex);
 
 /* ---- the CAN task's half ------------------------------------------------ *
- * Drains the request queue, performs the sends, expires the arm gate and
- * services cyclic repeats. Called from the CAN reader task on every pass, and
- * from nowhere else. */
-/* Called once PER CONTROLLER on every pass. Each call performs only the
- * requests and repeats belonging to that bus; anything for the other one is
- * put back in order, because a group of values that must leave in one frame
- * must not be split by a request for a different wire. */
+ * Drains the request queue and transmits the frames it finds there, each of
+ * which arrived complete. Called once PER CONTROLLER on every pass of the CAN
+ * reader task, and from nowhere else. Each call performs only the requests
+ * belonging to that bus; anything for the other one is put back in order,
+ * because a request that must not be reordered is the whole reason the queue
+ * is a FIFO. */
 void txService(MCP2515 &can, uint8_t bus);
+
+/* ---- the loop task's half ----------------------------------------------- *
+ * Both of these run from loop() and never from the CAN task, for the same
+ * reason: work done there is measured in lost frames - see the notes in
+ * cantx.cpp. */
+
+/* Expires the arm gate and builds the frame for every cyclic repeat that has
+ * come due, putting each on the request queue. */
+void txCyclicService();
+
+/* Writes the log line for every send that has finished since the last call. */
+void txLogService();
 
 const char *txStatusText(uint8_t status);

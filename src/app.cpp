@@ -825,6 +825,11 @@ void appSetup() {
 
   xTaskCreatePinnedToCore(canTaskFn, "can", TASK_STACK_CAN, nullptr,
                           TASK_PRIO_CAN, &s_canTask, TASK_CORE_CAN);
+  /* A send queued from loop() wakes this task straight away, so it goes out in
+   * the quiet gap it was queued in rather than waiting for the next burst to
+   * wake the task - see the note on txSetWakeHook in cantx.h. */
+  txSetWakeHook([](void *) { if (s_canTask) xTaskNotifyGive(s_canTask); },
+                nullptr);
   xTaskCreatePinnedToCore(recorderTask, "writer", TASK_STACK_WRITER, nullptr,
                           TASK_PRIO_WRITER, nullptr, TASK_CORE_WRITER);
 
@@ -910,6 +915,8 @@ void appLoop() {
 #endif
   webService();
   netService();
+  txCyclicService();
+  txLogService();
 
   /* Any dashboard change waiting to reach flash goes out here, once nothing is
    * being recorded - writing NVS stops the flash cache, and the CAN interrupt

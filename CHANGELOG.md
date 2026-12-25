@@ -1,5 +1,88 @@
 # Changelog
 
+## Unreleased
+
+### Pressing Send no longer costs received frames
+
+Every release up to and including v2.0.2 lost a few received frames each time
+somebody pressed Send on the dashboard. It was never large and it was always
+counted — a recording that says `lost 0` was still telling the truth — but it
+was there, and on the bench it was reproducible: a 10-minute recording with a
+Send every 0.4 s lost 553 frames on v2.0.2 and none at all when nothing was
+sent.
+
+The cause was where the work happened, not what the work was. Turning a
+setpoint into a frame means reading the frame map, recovering the message's
+other bytes and inserting bits: 318 µs on average and 891 µs at worst, measured
+over 3 044 sends. All of it ran in the CAN task — the one task with a hard
+receive deadline — and nothing empties the controllers while it runs. Inside a
+sensor burst frames arrive every ~0.5 ms and two receive buffers are full in
+about 1 ms, so that window was long enough to lose one.
+
+The proof it was the building and not the sending: a **one-off** Send, typed
+into the Send tab as raw bytes, has nothing to build, and cost zero frames in
+the same runs. Dashboard sends and one-off sends were alternated 0.2 s apart
+inside a single recording, so both saw the same bus in the same minute.
+
+So a request now reaches the CAN task with its frame **already built**, by the
+task that asked for it, where a few hundred microseconds cost nothing. The CAN
+task drains, transmits, records the outcome and requeues a lost arbitration —
+and does nothing else. Two consequences worth knowing about:
+
+- Cyclic repeats are scheduled from `loop()` rather than from the CAN task, for
+  the same reason: a repeat is a setpoint, so servicing one means building a
+  frame, and a 20 ms repeat would have done it fifty times a second. The period
+  is unaffected — `loop()` runs hundreds of times a second and the schedule
+  steps from the deadline, not from now.
+- A group of values that share one frame is now assembled where it is asked
+  for, so only the finished frame is ever queued.
+- **Queueing a send wakes the CAN task.** Moving the work out revealed a second
+  problem, and it is worth knowing about because it would bite anyone making
+  the same change. The CAN task sleeps until a frame arrives, so on a bus whose
+  traffic comes in bursts its passes happen *during* the bursts. A send queued
+  from `loop()` in the quiet gap then sat there until the next burst woke the
+  task, and went out against every sensor frame arbitrating at once. Measured
+  with a repeat whose period walks the whole bus cycle: **2 124 sends failed in
+  ten minutes, against 51 before the change.** No received frames were lost
+  either way — this cost transmissions, not recordings — but it was a real
+  regression and it is fixed. A retry put back for a later pass deliberately
+  does *not* wake the task: the point of a later pass is to let the burst that
+  won arbitration finish.
+
+### Measured
+
+A 93 ms cyclic repeat (chosen so it samples every phase of the bus cycle — see
+below) plus a Send every 0.2 s, ten minutes each, same bus:
+
+| | repeats delivered | failed sends | **frames lost** |
+|---|---:|---:|---:|
+| v2.0.2 | 6 352 | 51 | **290** |
+| v2.0.3 without the wake | 4 292 | 2 124 | **0** |
+| **v2.0.3** | **6 264** | **125** | **0** |
+
+Then one hour of all of it at once — 93 ms repeat, alternating Sends every
+0.2 s, the web UI polled throughout: 1 316 744 frames, 3 890 027 rows,
+53 006 transmitted frames, **`lost 0`**, `ovfEvents=0`, `dropped=0`,
+`sdWriteFails=0`, `allocFail=0`, and every one of the eight cyclic streams
+complete with no gap anywhere in the file.
+
+### A note on choosing a cyclic period
+
+Not a change, but it came out of the same work and it will cost somebody a day
+otherwise. **A cyclic period that is a multiple of the bus's own cycle time is
+phase-locked**: every repeat is attempted at the same point in that cycle, so
+whether it wins arbitration is decided once, by whatever phase the run started
+at, and then repeated thousands of times. Four ten-minute runs with a 100 ms
+repeat against a 20 ms sensor cycle missed 17, 103, 217 and 335 periods on the
+same hardware and the same firmware versions, purely by starting at different
+moments. If repeats are being refused and the period divides evenly into the
+traffic's cycle, change the period before changing anything else.
+
+`test_cantx.cpp` pins the invariant in the one way that cannot rot: it asks for
+a grouped send, takes the frame map away, and then lets the CAN task run. The
+frame still goes out carrying both values — which it could not do if anything
+were still being built there.
+
 ## v2.0.3 — the retry added in v2.0.2 could send the wrong payload
 
 **Use this instead of v2.0.2 if you use the Send tab.** The retry across CAN

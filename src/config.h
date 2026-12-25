@@ -584,8 +584,10 @@
  * phone in someone's pocket is not still armed an hour later. */
 #define TX_ARM_TIMEOUT_MS   300000UL
 
-/* Fastest a cyclic setpoint may repeat. The CAN task wakes every 20 ms, so
- * anything below that would simply be rounded up to it. */
+/* Fastest a cyclic setpoint may repeat. Repeats are built and queued from
+ * loop(), which runs hundreds of times a second, so the limit here is about
+ * what is sensible to put on a bus rather than about what the firmware can
+ * keep up with. */
 #define TX_CYCLIC_MIN_MS    50
 
 /* Attempts before a send is reported as having lost arbitration. Losing it once

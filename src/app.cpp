@@ -61,6 +61,7 @@
 #include "dbc.h"
 #include "decode.h"
 #include "logger.h"
+#include "drvlog.h"
 #include "recorder.h"
 #include "netcfg.h"
 #include "webui.h"
@@ -551,6 +552,10 @@ void appSetup() {
   delay(300);
 
   logInit();
+  /* The SD driver says exactly WHY a write failed - but through log_w/log_e,
+   * which print on UART0. On a machine the USB cable to UART0 is usually not
+   * there, so the recording only ever said THAT a write failed. */
+  drvLogBegin();
 
 #if PIN_STATUS_LED >= 0
   pinMode(PIN_STATUS_LED, OUTPUT);
@@ -917,6 +922,7 @@ void appLoop() {
   netService();
   txCyclicService();
   txLogService();
+  drvLogService();
 
   /* Any dashboard change waiting to reach flash goes out here, once nothing is
    * being recorded - writing NVS stops the flash cache, and the CAN interrupt

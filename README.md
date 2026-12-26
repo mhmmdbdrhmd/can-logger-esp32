@@ -1,6 +1,6 @@
 <h1 align="center">dual-can-logger-esp32</h1>
 <p align="center"><i>ESP32 logger for two CAN buses at once, with optional DBC decoding</i></p>
-<p align="center"><img alt="platform" src="https://img.shields.io/badge/platform-ESP32-E7352C?style=flat-square"> <img alt="framework" src="https://img.shields.io/badge/framework-Arduino%20%7C%20PlatformIO-00979D?style=flat-square&logo=arduino&logoColor=white"> <img alt="license" src="https://img.shields.io/badge/license-MIT-3FB950?style=flat-square"> <img alt="build" src="https://img.shields.io/badge/build-esp32dev%20compiles-58A6FF?style=flat-square"> <img alt="release" src="https://img.shields.io/badge/release-v2.0.3-8957E5?style=flat-square"></p>
+<p align="center"><img alt="platform" src="https://img.shields.io/badge/platform-ESP32-E7352C?style=flat-square"> <img alt="framework" src="https://img.shields.io/badge/framework-Arduino%20%7C%20PlatformIO-00979D?style=flat-square&logo=arduino&logoColor=white"> <img alt="license" src="https://img.shields.io/badge/license-MIT-3FB950?style=flat-square"> <img alt="build" src="https://img.shields.io/badge/build-esp32dev%20compiles-58A6FF?style=flat-square"> <img alt="release" src="https://img.shields.io/badge/release-v2.2.0-8957E5?style=flat-square"></p>
 
 > Log **two CAN buses at once** to one SD card, on one clock, with **nothing
 > bus-specific compiled in** — identifiers, scaling and units all come from DBC
@@ -544,15 +544,21 @@ mid-erase may survive into that.
 ## 5. What gets recorded
 
 Recording starts automatically as soon as the SD card and CAN controller come up,
-so nothing is missed at power-on. Files are numbered from 1:
+so nothing is missed at power-on. Each run gets **its own folder**, numbered
+from 1:
 
 ```
-/1.csv   /1.log   /1.meta
-/2.csv   /2.log   /2.meta
+/rec0001/1.csv   /rec0001/1.log   /rec0001/1.meta
+/rec0002/2.csv   /rec0002/2.log   /rec0002/2.meta
 ```
 
 A slot counts as taken if *either* file exists, so the set always shares a
-number. **Both buses go into the same files** — one CSV, one clock, with a bus
+number. A day of runs is then a list of directories rather than four files per
+run flattened into the root, which matters once there are forty of them.
+
+**A CSV that reaches 4 GB is continued in the next file** rather than failing
+on the FAT32 limit; each continuation gets its own `.meta`, so every piece
+stays self-describing. **Both buses go into the same files** — one CSV, one clock, with a bus
 column — because the reason to record two buses on one device is to be able to
 line them up afterwards, and two files would make that a join.
 
@@ -1177,6 +1183,131 @@ never assembled in RAM. It has to load from a hotspot with no route anywhere,
 which rules out every CDN and therefore every gauge library there is.
 
 ---
+
+
+## 6a. Making a silent CANopen device talk
+
+Some CANopen devices produce nothing until they are told to. They boot into
+PRE-OPERATIONAL, emit no PDO, and some will not honour an NMT Start until a set
+of vendor objects has been written over SDO first. Point a logger at that bus
+and you get a flawless recording of nothing but heartbeats — complete, provably
+lossless, and worthless.
+
+> [!IMPORTANT]
+> This is the only part of the firmware that **transmits without being armed**
+> from the dashboard. With no `/canopen.txt` on the card it does not run and the
+> logger stays a pure listener. That is the default, and it is deliberate.
+
+### What goes on the card
+
+`/canopen.txt`, key = value, `#` to end of line is a comment:
+
+```
+# The node that gets the objects below and the NMT Start. 1..127.
+node = 1
+
+# A second node that only needs a Start - no objects. 0 or omitted for none.
+start_also = 0
+
+# The objects to write, in the order they go out.
+#   sdo = index:sub:bytes:value      (any field hex or decimal)
+sdo = 0x1017:00:2:1000
+sdo = 0x1800:02:1:255
+```
+
+**The order of the `sdo` lines is the order they go out in**, because for a
+device that checks a sequence the order *is* the content.
+[`examples/canopen.txt`](examples/canopen.txt) ships with the two ordinary
+CiA 301 objects above — producer heartbeat time and a TPDO transmission type —
+as an example of the *form*. What your device needs is in its own
+documentation, and nothing else can tell you: vendor objects are usually a
+signature the device checks rather than settings with meanings.
+
+A file that names no node, or no file at all, leaves the bring-up disarmed. A
+line that cannot be read is counted and logged, and the rest of the file still
+runs — a typo in object nine should not silently cancel objects one to eight.
+
+### What it does
+
+| step | frame |
+|---|---|
+| 1 | `0x000` `80 <node>` — pre-operational, because CiA 301 expects configuration to happen there and a node that is already OPERATIONAL may refuse a write |
+| 2 | one SDO write per `sdo` line, in order, each retried and each either acknowledged or recorded with its abort code |
+| 3 | `0x000` `01 <node>` — Start |
+| 4 | `0x000` `80 <node>`, then `01 <node>` again — the deliberate re-kick, which is what moves a device that ignored the first Start |
+| 5 | `0x000` `01 <start_also>`, if one is named |
+
+Held off until the recording file is open, so the exchange lands **inside** the
+file it belongs to rather than in the gap before it existed. Every frame it
+sends is pushed into the recording on the same clock as the device's answers,
+so how long a node took to answer is measurable afterwards. CSV rows are held
+until the first bring-up finishes (bounded by `CSV_HOLD_MAX_MS`), so the file
+does not open with a hole where the device was being configured.
+
+If the node stops producing PDOs later — a power dip on its side, a guarding
+timeout, an NMT Reset from another master — the whole sequence runs again.
+
+### Why it is not `cantx.cpp`
+
+Two reasons, and neither is stylistic. **The arm gate is the wrong shape:** it
+exists so a stray tap on a phone cannot move a hydraulic ram, and it expires by
+itself for the same reason; this has to run at boot, when there is no browser
+to arm anything. **An SDO is a conversation:** it has to match the reply at
+`0x580+node` against the request it just put out at `0x600+node` and decide,
+within a timeout, whether to retry, record an abort code or move on. A
+fire-and-forget queue cannot express that.
+
+It runs as a state machine ticked by the CAN task between drains — the same
+task that owns the controller, so no lock is needed and the receive path is
+never held up. `test/test_canopen_boot.cpp` drives the whole thing on a host
+with no hardware: retries, aborts, the fallback, the watchdog, and the file
+format.
+
+## 6b. The SDO tab
+
+Read or write any object on any node, and ask a node what it has mapped into
+its TPDOs. It is what a laptop, a serial cable and a vendor tool do, on the
+phone already in your hand next to the machine.
+
+Three primitives and deliberately no device knowledge:
+
+| | |
+|---|---|
+| **Read** | one object, by index and sub-index. Harmless, allowed at any time |
+| **Write** | one object, 1–4 bytes. Needs the Send tab **armed**, and is refused while recording |
+| **Read TPDO mapping** | `0x1800+n` and `0x1A00+n` for each TPDO: what triggers it and what it carries |
+
+The mapping read is the one with real leverage — it turns the answer into
+frame-map lines for what that node *actually* sends, which is otherwise a
+transcription job against a manual. The signal names it generates are
+positional (`N3_TPDO1_6000_01`) on purpose: only the device's documentation
+knows what an object means, and a name that looks meaningful but was guessed is
+worse than one that obviously was not. Paste them into your `.dbc` and rename
+them.
+
+> [!WARNING]
+> **A write changes the device.** Some objects are stored in the node's own
+> memory and survive a power cycle. The write is logged before it goes out, and
+> the page asks first.
+
+Abort codes are shown as CiA 301 codes, with plain English only for the handful
+that are unambiguous — the code is the diagnosis, and paraphrasing the rest
+would lose it.
+
+## 6c. Getting a recording off the card
+
+**Share logs**, in the web app, lists what is on the card and lets the browser
+download a run — or several — as a zip it assembles itself.
+
+The logger never builds the zip. It has no memory to build one in: what runs
+out on this board is the largest free block, and a few hundred kilobytes of
+archive is not something it can hold. It serves the files; the browser does the
+packing. Progress is shown and the transfer can be cancelled, and a cancelled
+or abandoned transfer stops the read rather than running to completion into a
+socket nobody is draining.
+
+Taking the card out is still faster for a day's worth. This is for the run you
+want to look at now, standing next to the machine.
 
 ## 7. Sending values back to the bus
 
@@ -1817,6 +1948,14 @@ signature mismatch — only a real `pio run` does that, which is why CI does bot
 ---
 
 ## 11. Tuning
+
+> **How big a frame map can this board hold before the web app stops working?**
+> [`docs/memory-budget.md`](docs/memory-budget.md) answers it with arithmetic
+> rather than a guess: every figure there is a `sizeof` taken from the real
+> toolchain, a count taken from a real file, or a number the firmware printed
+> about itself. The short version is that what runs out is not the free heap
+> but the **largest free block**, and the two fail at very different points.
+
 
 All in `src/config.h`:
 

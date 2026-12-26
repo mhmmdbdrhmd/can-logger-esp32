@@ -1,87 +1,155 @@
 # Changelog
 
-## Unreleased
+## v2.2.0 — CANopen bring-up, Share logs, and a recorder that survives a bad write
 
-### Pressing Send no longer costs received frames
+A firmware line that ran on hardware for months, merged back. Everything below
+is either visible in the source or was measured on a bench; nothing is
+inferred, and where a number came from one particular rig it says so.
 
-Every release up to and including v2.0.2 lost a few received frames each time
-somebody pressed Send on the dashboard. It was never large and it was always
-counted — a recording that says `lost 0` was still telling the truth — but it
-was there, and on the bench it was reproducible: a 10-minute recording with a
-Send every 0.4 s lost 553 frames on v2.0.2 and none at all when nothing was
-sent.
+**Setup files, frame maps and recordings from v2.0.x are unchanged.** The CSV
+schema, `/dash.cfg`, the setup bundle and the `.meta` sidecar all keep their
+v2.0.x meaning.
 
-The cause was where the work happened, not what the work was. Turning a
-setpoint into a frame means reading the frame map, recovering the message's
-other bytes and inserting bits: 318 µs on average and 891 µs at worst, measured
-over 3 044 sends. All of it ran in the CAN task — the one task with a hard
-receive deadline — and nothing empties the controllers while it runs. Inside a
-sensor burst frames arrive every ~0.5 ms and two receive buffers are full in
-about 1 ms, so that window was long enough to lose one.
+### Making a silent CANopen device talk
 
-The proof it was the building and not the sending: a **one-off** Send, typed
-into the Send tab as raw bytes, has nothing to build, and cost zero frames in
-the same runs. Dashboard sends and one-off sends were alternated 0.2 s apart
-inside a single recording, so both saw the same bus in the same minute.
+Some CANopen devices produce nothing until they are told to: they boot into
+PRE-OPERATIONAL, emit no PDO, and some will not honour an NMT Start until a set
+of vendor objects has been written over SDO first. A logger pointed at such a
+bus records heartbeats and nothing else — complete, provably lossless, and
+worthless.
 
-So a request now reaches the CAN task with its frame **already built**, by the
-task that asked for it, where a few hundred microseconds cost nothing. The CAN
-task drains, transmits, records the outcome and requeues a lost arbitration —
-and does nothing else. Two consequences worth knowing about:
+The sequence is **configuration, not code**. `/canopen.txt` on the card names
+the node, the objects to write and, optionally, a second node that only needs a
+Start. `examples/canopen.txt` ships with two ordinary CiA 301 objects as an
+example of the form.
 
-- Cyclic repeats are scheduled from `loop()` rather than from the CAN task, for
-  the same reason: a repeat is a setpoint, so servicing one means building a
-  frame, and a 20 ms repeat would have done it fifty times a second. The period
-  is unaffected — `loop()` runs hundreds of times a second and the schedule
-  steps from the deadline, not from now.
-- A group of values that share one frame is now assembled where it is asked
-  for, so only the finished frame is ever queued.
-- **Queueing a send wakes the CAN task.** Moving the work out revealed a second
-  problem, and it is worth knowing about because it would bite anyone making
-  the same change. The CAN task sleeps until a frame arrives, so on a bus whose
-  traffic comes in bursts its passes happen *during* the bursts. A send queued
-  from `loop()` in the quiet gap then sat there until the next burst woke the
-  task, and went out against every sensor frame arbitrating at once. Measured
-  with a repeat whose period walks the whole bus cycle: **2 124 sends failed in
-  ten minutes, against 51 before the change.** No received frames were lost
-  either way — this cost transmissions, not recordings — but it was a real
-  regression and it is fixed. A retry put back for a later pass deliberately
-  does *not* wake the task: the point of a later pass is to let the burst that
-  won arbitration finish.
+**With no file, nothing is sent.** That default matters: this is the only part
+of the firmware that writes to a bus without being armed from the dashboard, so
+a logger plugged into a bus it was not configured for stays a pure listener.
 
-### Measured
+It runs as a state machine ticked by the CAN task between drains, not as
+straight-line code with `delay()`, so the receive path is never held up.
+`test_canopen_boot.cpp` drives the whole sequence — retries, aborts, the
+fallback, the watchdog — on the host with no hardware, and covers the file
+format too.
 
-A 93 ms cyclic repeat (chosen so it samples every phase of the bus cycle — see
-below) plus a Send every 0.2 s, ten minutes each, same bus:
+### An SDO tool on its own tab
 
-| | repeats delivered | failed sends | **frames lost** |
-|---|---:|---:|---:|
-| v2.0.2 | 6 352 | 51 | **290** |
-| v2.0.3 without the wake | 4 292 | 2 124 | **0** |
-| **v2.0.3** | **6 264** | **125** | **0** |
+Read any object, write any object, or ask a node what it has mapped into its
+TPDOs. The mapping read turns the answer into frame-map lines for what that
+node actually sends, with positional signal names, because only the device's
+documentation knows what an object means and a guessed name that looks
+meaningful is worse than one that obviously is not.
 
-Then one hour of all of it at once — 93 ms repeat, alternating Sends every
-0.2 s, the web UI polled throughout: 1 316 744 frames, 3 890 027 rows,
-53 006 transmitted frames, **`lost 0`**, `ovfEvents=0`, `dropped=0`,
-`sdWriteFails=0`, `allocFail=0`, and every one of the eight cyclic streams
-complete with no gap anywhere in the file.
+Reading is harmless and always allowed. Writing needs the Send tab armed and is
+refused while recording: it changes the device, some objects are stored in the
+node's own memory, and a node that stops to answer is a hole in the recording.
 
-### A note on choosing a cyclic period
+### Share logs
 
-Not a change, but it came out of the same work and it will cost somebody a day
-otherwise. **A cyclic period that is a multiple of the bus's own cycle time is
-phase-locked**: every repeat is attempted at the same point in that cycle, so
-whether it wins arbitration is decided once, by whatever phase the run started
-at, and then repeated thousands of times. Four ten-minute runs with a 100 ms
-repeat against a 20 ms sensor cycle missed 17, 103, 217 and 335 periods on the
-same hardware and the same firmware versions, purely by starting at different
-moments. If repeats are being refused and the period divides evenly into the
-traffic's cycle, change the period before changing anything else.
+A recording is four files in a folder, and the only way off the card was to
+take the card out. The browser now lists the card and assembles a zip itself —
+the logger never builds one, because it has no memory to build it in. Progress
+is shown, the transfer can be cancelled, and a cancelled or abandoned transfer
+stops the read instead of running to completion into a socket nobody is
+draining.
 
-`test_cantx.cpp` pins the invariant in the one way that cannot rot: it asks for
-a grouped send, takes the frame map away, and then lets the CAN task run. The
-frame still goes out carrying both values — which it could not do if anything
-were still being built there.
+### Recordings
+
+- **One folder per recording**, `/recNNNN/`, so a day of runs is a list of
+  directories rather than four files per run flattened into the root.
+- **A CSV that reaches 4 GB is continued** in the next file instead of failing
+  on the FAT32 limit. Each continuation gets its own `.meta`.
+- **`t_us` counts from the recording's start** rather than from the first
+  frame, so a file whose first rows are held back still shares its time base
+  with the `.log`.
+- Queued frames older than the recording are skipped and counted instead of
+  being written with a timestamp from the previous run.
+
+### A failed SD write is retried, not given up on
+
+A short write used to end the recording's data while rows kept counting and
+`lost` stayed 0 — on the bench, one bad write cost 23 minutes of data. The card
+is now remounted, the file reopened for append and the write retried.
+`sdRecoveries` counts the rescues, `sdLostBytes` the bytes that never arrived,
+and the last failure is kept — bytes asked, bytes written, how long it took —
+so the fault names itself on the page.
+
+### A latched error flag no longer deafens a bus
+
+The MCP2515 holds INT low while any enabled flag is set, ERRIF and MERRF
+included, and the input is edge-triggered: a flag latched at the end of a pass
+means no later frame can make a new edge. Measured on the bench, that bus was
+deaf for 6.2 ms and overran three frames. The interrupt now clears such a flag
+itself, the task re-runs while a line is still low, and a 500 µs timer watches
+both lines as a backstop.
+
+### Memory
+
+The web server fails long before the heap is empty, because what runs out is
+the **largest free block**. This release gives back about 10 KB of RAM at link
+(34.2 % → 24.6 %) and removes the two ways a single request could take the rest:
+
+- Send timeouts are bounded and `SO_SNDTIMEO` is set on every response, so a
+  client that stops reading cannot hold the single-threaded server.
+- The status reply and the setup file are built in a buffer taken once, or sent
+  a window at a time, instead of in a `String` that reallocates as it grows —
+  Arduino's `String` grows by exact reallocs, so a reply that outgrows its
+  reserve copies itself repeatedly through the one heap the server also needs
+  to accept a connection.
+- The open `.csv` and `.log` get 512-byte stdio buffers instead of 4 KB each.
+- The log ring is 24 lines rather than 80, and one `/api/log` reply is capped.
+- Wi-Fi receive buffers are capped, and the gateway is probed: an association
+  can outlive the access point having forgotten it, and the status line said
+  "connected" while the dashboard answered nothing.
+
+`docs/memory-budget.md` has the arithmetic — every figure a `sizeof` from the
+real toolchain, a count from a real file, or something the firmware printed.
+
+### Faster where it was costing frames
+
+- **The controllers are read from IRAM.** Reads took up to 850 µs while the web
+  server streamed the page: the CAN code runs from flash through core 1's
+  cache, and a page served from flash on the same core evicts it. The read path
+  is now resident, with an SPI fast path that drives the VSPI block directly
+  and is proved on the hardware before it is trusted.
+- **A send's frame is built off the CAN task.** Turning a setpoint into bytes
+  took 318 µs on average and 891 µs at worst over 3 044 sends, all of it in the
+  task with the receive deadline. Measured over ten minutes with a repeat and a
+  Send every 0.2 s: 290 frames lost before, 0 after.
+- **Queueing a send wakes the CAN task**, so it goes out in the quiet gap it was
+  queued in rather than against the next burst. Without the wake, 2 124 sends
+  failed in ten minutes against 51 before the change.
+- **CPU load that means something.** The old figure was 1000 minus the three
+  task spans, which double-counts preemption — it reached 127 % and read 0 %
+  idle for a whole run. Core 1's tick interrupt now counts the ticks landing in
+  the idle task, per core.
+
+### Smaller things
+
+- The Arduino drivers' own warnings reach the log. The SD driver says exactly
+  why a write failed, but through `log_w`/`log_e` on UART0, where on a machine
+  there is usually no cable. That is the difference between diagnosing a card
+  and replacing one.
+- A failed OTA restarts the recording. `onError` re-armed CAN but never
+  restarted it, so a dropped upload left the logger recording nothing until a
+  power cycle.
+- `-DMEM_TRACE=1` builds a heap tracer that names the task holding the
+  low-water mark. A normal build compiles it to nothing.
+- Four columns at phone width, no sideways scrolling, and health tiles that
+  answer a tap with the detail behind the number.
+
+### Not carried over
+
+- **The runtime 500 ↔ 250 bit-rate switch.** It solves the same problem as the
+  boot-time search (`CANn_AUTODETECT`) but during the recording rather than
+  before it, so its own notes record garbage rows reaching the CSV before the
+  switch. One mechanism for one job. The driver keeps `rebitrate()`, which is
+  what such a switch would need.
+- **The replay and loopback test harness**, which existed to replay a recorded
+  trace into the second controller.
+- **The windowed `dash.cfg` serialiser is here; the branch's single shared
+  role is not** — this firmware keeps one role per bus.
 
 ## v2.0.3 — the retry added in v2.0.2 could send the wrong payload
 

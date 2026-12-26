@@ -177,7 +177,15 @@ static inline size_t uxQueueMessagesWaiting(QueueHandle_t h) { return h ? h->q.s
 
 typedef void *TaskHandle_t;
 static inline void vTaskDelay(int) {}
-static inline unsigned uxTaskGetStackHighWaterMark(TaskHandle_t) { return 0; }
+/* mem.cpp starts its heap sampler on core 0; nothing to run on the host. */
+static inline void *xTaskGetCurrentTaskHandle() { return nullptr; }
+#define taskSCHEDULER_SUSPENDED 0
+static inline int xTaskGetSchedulerState() { return 2; }
+static inline unsigned xTaskGetTickCountFromISR() { return 0; }
+static inline unsigned xTaskGetTickCount() { return 0; }
+static inline int xPortGetCoreID() { return 1; }
+static inline const char *pcTaskGetName(void *) { return "host"; }
+static inline int xTaskCreatePinnedToCore(void (*)(void *), const char *, unsigned, void *, unsigned, void *, int) { return 1; }
 
 typedef void *SemaphoreHandle_t;
 static inline SemaphoreHandle_t xSemaphoreCreateMutex() { return (void *)1; }

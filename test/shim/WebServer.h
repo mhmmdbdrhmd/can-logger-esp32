@@ -31,6 +31,7 @@ public:
   void onNotFound(void(*)()) {}
   void begin() {}
   void handleClient() {}
+  void close() {}
   void send(int, const char*, const String&) {}
   void send(int, const char*, const char*) {}
   void send_P(int, const char*, const char*) {}

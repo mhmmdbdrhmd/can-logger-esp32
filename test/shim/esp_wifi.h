@@ -8,7 +8,7 @@
  * None of that can happen on a host: there is no radio and no driver. What the
  * shim is for is making the CALL SITE compile and type-check, so a change to
  * the sequence is caught here rather than on the bench - the same reason every
- * other shim in this directory exists (where drifted
+ * other shim in this directory exists (UPSTREAM_BUGS.md #10, where drifted
  * signatures hid real faults).
  *
  * The functions answer ESP_OK so the code takes its normal path; the counters

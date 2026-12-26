@@ -59,34 +59,21 @@ int main() {
   printf("\n== ring wrap (%d lines deep) ==\n", WEB_LOG_LINES);
   for (int i = 0; i < 300; i++) { LOG_LIVE(LVL_INFO, "flood %d", i); logService(); }
   String j4; uint32_t s4 = webLogToJson(0, j4);
-  ck("clamped to ring depth", countJson(j4) == WEB_LOG_LINES,
+  ck("one reply is capped", countJson(j4) == WEB_LOG_MAX_REPLY,
      "got " + std::to_string(countJson(j4)));
-  ck("holds the NEWEST lines", j4.find("flood 299") != std::string::npos &&
-                               j4.find("flood 100") == std::string::npos);
-  ck("seq keeps counting", s4 == 306, "seq=" + std::to_string(s4));
-
-  /* A capped reply, as /api/log sends it: a few lines at a time, and polling
-   * with the returned sequence walks the rest without skipping or repeating. */
-  {
-    uint32_t at = 0, polls = 0, total = 0;
-    std::string all;
-    for (;;) {
-      String jc;
-      const uint32_t next = webLogToJson(at, jc, 16);
-      const int n = countJson(jc);
-      if (n > 16) { total = 9999; break; }
-      if (n == 0) break;
-      total += n; all += jc; at = next; polls++;
-    }
-    ck("a capped reply never exceeds its cap, and the polls add up to the ring",
-       total == (uint32_t)WEB_LOG_LINES && polls == (WEB_LOG_LINES + 15) / 16,
-       "lines=" + std::to_string(total) + " polls=" + std::to_string(polls));
-    ck("in order, oldest to newest",
-       all.find("flood 220") != std::string::npos &&
-       all.find("flood 220") < all.find("flood 299"));
-    ck("and the last poll ends at the newest sequence", at == s4,
-       "at=" + std::to_string(at));
+  const std::string oldest = "flood " + std::to_string(300 - WEB_LOG_LINES) + "\"";
+  const std::string gone   = "flood " + std::to_string(299 - WEB_LOG_LINES) + "\"";
+  ck("starts at the oldest line still held", j4.find(oldest) != std::string::npos &&
+                                             j4.find(gone) == std::string::npos);
+  /* the client continues from the seq it was given, as the dashboard does */
+  size_t total = countJson(j4); std::string last = j4;
+  for (int k = 0; k < 10 && s4 < 306; k++) {
+    String jj; s4 = webLogToJson(s4, jj); total += countJson(jj); last = jj;
   }
+  ck("catching up delivers the whole ring", total == WEB_LOG_LINES,
+     "got " + std::to_string(total));
+  ck("ending on the NEWEST line", last.find("flood 299") != std::string::npos);
+  ck("seq keeps counting", s4 == 306, "seq=" + std::to_string(s4));
 
   /* a client reporting a sequence from before a reboot must not hang */
   String j5; uint32_t s5 = webLogToJson(999999, j5);

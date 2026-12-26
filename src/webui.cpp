@@ -320,7 +320,7 @@ static void handleStatus() {
 
   j  = "{\"sd\":";      j += g_rec.sdOk ? 1 : 0;
   j += ",\"sdErr\":";   j += g_rec.sdError ? 1 : 0;
-  j += ",\"sdLost\":";  j += (g_rec.sdBytesLost + 1023UL) / 1024UL;
+  j += ",\"sdLost\":";  j += (uint32_t)((g_rec.sdLostBytes + 1023ULL) / 1024ULL);
   j += ",\"sdType\":\"";j += g_rec.sdType; j += '"';
   j += ",\"sdMB\":";    j += (uint32_t)g_rec.sdSizeMB;
   j += ",\"rec\":";     j += g_rec.recording ? 1 : 0;
@@ -387,12 +387,12 @@ static void handleLog() {
    * connection. Now a few lines a reply, into one buffer taken once. At a
    * 700 ms poll that is still over 20 lines a second. */
   static String j;
-  if (!j.reserve(WEB_LOG_REPLY_RESERVE)) {
+  if (!j.reserve(WEB_LOG_RESERVE)) {
     s_srv->send(503, "application/json", "{\"error\":\"no memory\"}");
     return;
   }
   j  = "{\"lines\":[";
-  const uint32_t seq = webLogToJson(since, j, WEB_LOG_PER_REPLY);
+  const uint32_t seq = webLogToJson(since, j);
   j += "],\"seq\":"; j += seq; j += "}";
 
   s_srv->sendHeader("Cache-Control", "no-store");
@@ -538,7 +538,7 @@ static void handleDash() {
   j += ",\"rec\":";   j += g_rec.recording ? 1 : 0;
   j += ",\"sd\":";    j += g_rec.sdOk ? 1 : 0;
   j += ",\"sdErr\":"; j += g_rec.sdError ? 1 : 0;
-  j += ",\"sdLost\":"; j += (g_rec.sdBytesLost + 1023UL) / 1024UL;
+  j += ",\"sdLost\":"; j += (uint32_t)((g_rec.sdLostBytes + 1023ULL) / 1024ULL);
   j += ",\"sdType\":\""; j += g_rec.sdType; j += '"';
   j += ",\"sdMB\":";  j += (uint32_t)g_rec.sdSizeMB;
 

@@ -1,7 +1,27 @@
 #include "mem.h"
 #include "logger.h"
-#include "dbc.h"      /* name_max - named in the survival line below */
+#include "dbc.h"      /* DBC_NAME_MAX - picks the survival line below */
 #include <esp_heap_caps.h>
+#include "recorder.h"   /* g_rec.heapWalkMaxUs */
+#include "config.h"
+
+#if defined(WIFI_RX_WRAP) && WIFI_RX_WRAP
+#include <esp_wifi.h>
+/* See WIFI_DYN_RX_BUFS. Arduino builds the config itself, so the cap is put
+ * on the way into the IDF instead. */
+extern "C" esp_err_t __real_esp_wifi_init(const wifi_init_config_t *c);
+extern "C" esp_err_t __wrap_esp_wifi_init(const wifi_init_config_t *c) {
+  if (!c) return __real_esp_wifi_init(c);
+  wifi_init_config_t m = *c;
+  if (m.dynamic_rx_buf_num > WIFI_DYN_RX_BUFS) m.dynamic_rx_buf_num = WIFI_DYN_RX_BUFS;
+  /* the block-ack window has to fit in the receive buffers */
+  if (m.ampdu_rx_enable && m.rx_ba_win > m.dynamic_rx_buf_num) m.rx_ba_win = m.dynamic_rx_buf_num;
+  return __real_esp_wifi_init(&m);
+}
+#endif
+
+/* Arduino's loopTask stack (see LOOP_TASK_STACK). */
+size_t getArduinoLoopTaskStackSize(void) { return LOOP_TASK_STACK; }
 
 /* WHY NOT ESP.getFreeHeap() / ESP.getMaxAllocHeap().
  *
@@ -43,8 +63,85 @@ static uint8_t  s_said     = 0;
 #define SAID_CRIT 0x02
 
 /* The largest block malloc() could actually return, right now. */
+/* heap_caps_get_largest_free_block() walks every block of the heap with the
+ * heap's spinlock held, which on ESP-IDF 4.4 means interrupts OFF on the
+ * calling core for the whole walk. Measured on this board: up to 3.1 ms
+ * during a page load (soak 171, v2.1.23) - and it was being called from the
+ * web loop on core 1, hundreds of times a second, on the same core as the CAN
+ * interrupt. The MCP2515 holds two frames, about 1 ms at this bus's burst
+ * spacing, so a walk that long is enough on its own to lose a frame.
+ *
+ * So the walk now happens in one place, on core 0, every 10 s (was twice a second), and every
+ * caller reads the cached result. Half a second stale is irrelevant for what
+ * the figure is used for. A core-1 malloc that collides with the walk still
+ * spins for its duration; that is now a rare collision, not a certainty. */
+static volatile uint32_t s_largestCache = 0;
+
+static uint32_t walkLargest() {
+  const uint32_t t0 = micros();
+  const uint32_t b = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  const uint32_t dt = micros() - t0;
+  if (dt > g_rec.heapWalkMaxUs) g_rec.heapWalkMaxUs = dt;
+  s_largestCache = b;
+  return b;
+}
+
+static void memSamplerTask(void *) {
+  for (;;) {
+    walkLargest();
+    /* 10 s, not 500 ms: soak 179 (v2.1.31) caught a 1243 us walk in the
+     * same second as a 982 us CAN frame wait. The walk holds the heap lock
+     * with interrupts off, and any malloc/free on either core spins behind
+     * it - so every walk is a window for that. Fewer walks, fewer windows. */
+    vTaskDelay(pdMS_TO_TICKS(10000));
+  }
+}
+
+/* ---- flash-operation monitor -------------------------------------------
+ * Wraps the IDF's flash guard so every operation that disables the cache is
+ * timed. Runs with the cache OFF between start and end: IRAM code and DRAM
+ * data only. */
+#include <esp_spi_flash.h>
+#include <esp_timer.h>
+static spi_flash_guard_funcs_t s_flashGuard;          /* DRAM */
+static const spi_flash_guard_funcs_t *s_flashDefault = nullptr;
+static volatile uint32_t s_flashT0 = 0;
+static void *volatile    s_flashTask = nullptr;
+
+static void IRAM_ATTR flashGuardStart() {
+  s_flashTask = (void *)xTaskGetCurrentTaskHandle();
+  s_flashDefault->start();
+  s_flashT0 = (uint32_t)esp_timer_get_time();
+}
+
+static void IRAM_ATTR flashGuardEnd() {
+  const uint32_t d = (uint32_t)esp_timer_get_time() - s_flashT0;
+  s_flashDefault->end();
+  g_rec.flashOps = g_rec.flashOps + 1;
+  g_rec.flashSecCount = g_rec.flashSecCount + 1;
+  if (d > g_rec.flashSecMaxUs) { g_rec.flashSecMaxUs = d; g_rec.flashSecTask = s_flashTask; }
+}
+
+void memWatchFlash() {
+  if (s_flashDefault) return;
+  s_flashDefault = spi_flash_guard_get();
+  if (!s_flashDefault || !s_flashDefault->start || !s_flashDefault->end) return;
+  s_flashGuard = *s_flashDefault;
+  s_flashGuard.start = flashGuardStart;
+  s_flashGuard.end   = flashGuardEnd;
+  spi_flash_guard_set(&s_flashGuard);
+}
+
+void memStartSampler() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+  walkLargest();
+  xTaskCreatePinnedToCore(memSamplerTask, "memwalk", 2048, nullptr, 1, nullptr, 0);
+}
+
 uint32_t memLargestBlock() {
-  return (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  return s_largestCache ? s_largestCache : walkLargest();
 }
 
 MemStat memStat() {
@@ -225,7 +322,7 @@ void memWebVerdict() {
            "measured run served under 10%% of its requests. The page and the "
            "JSON endpoints will stop answering within the first minute. The "
            "recording is unaffected and will not lose a frame - shrink the "
-           "frame maps, or export the setup with name_max 32, if you want the dashboard "
+           "frame maps, or drop DBC_NAME_MAX to 32, if you want the dashboard "
            "during this run.",
            (unsigned long)block, (unsigned long)MEM_WEB_DEAD);
 }

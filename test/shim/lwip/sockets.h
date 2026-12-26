@@ -25,3 +25,7 @@ struct linger {
 #ifndef SO_SNDTIMEO
 #define SO_SNDTIMEO 0x1005
 #endif
+
+/* webServerBeforeClose (webui.cpp) sets SO_LINGER straight on the fd the
+ * patched WebServer hands it. No socket on the host; the call just succeeds. */
+static inline int lwip_setsockopt(int, int, int, const void *, unsigned) { return 0; }

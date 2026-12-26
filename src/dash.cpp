@@ -404,43 +404,80 @@ uint16_t dashParse(DashConfig &c, const char *text, size_t len) {
  *  the hash the boot rule compares against the card would change on its own
  *  and re-import a file nobody edited.
  * ======================================================================== */
-static size_t appendStr(char *out, size_t cap, size_t n, const char *s) {
-  while (*s && n + 1 < cap) out[n++] = *s++;
-  if (n < cap) out[n] = '\0';
-  return n;
+/* Serialising into a window.
+ *
+ * The web server sends the setup file in small slices so it never has to hold
+ * the whole thing in one allocation - on a heap where the largest free block
+ * decides whether the dashboard can still take a connection, a 4 KB String is
+ * the difference between answering and refusing.
+ *
+ * Every byte goes through put(): it passes over the first `skip` bytes, writes
+ * what fits, and keeps COUNTING past the end. One pass therefore yields both
+ * the slice and the exact total length, so the server can set Content-Length
+ * without building the document twice. */
+struct DashOut {
+  char  *out;
+  size_t cap;
+  size_t skip;     /* bytes of the text to pass over before writing     */
+  size_t n;        /* bytes written to out                              */
+  size_t pos;      /* bytes of the text produced so far, written or not  */
+};
+
+static void put(DashOut &o, char ch) {
+  if (o.pos++ < o.skip) return;
+  if (o.n + 1 < o.cap) { o.out[o.n++] = ch; o.out[o.n] = '\0'; }
+}
+
+static void appendStr(DashOut &o, const char *s) {
+  while (*s) put(o, *s++);
 }
 
 /* Quotes a value only when it needs it, so the common case stays readable. */
-static size_t appendValue(char *out, size_t cap, size_t n, const char *v) {
+static void appendValue(DashOut &o, const char *v) {
   const bool quote = (v[0] == '\0') || strchr(v, ' ') || strchr(v, '\t');
-  if (quote) n = appendStr(out, cap, n, "\"");
-  for (const char *p = v; *p && n + 1 < cap; p++) {
-    if (*p == '"' || *p == '\n') continue;      /* cannot survive the format */
-    out[n++] = *p;
+  if (quote) appendStr(o, "\"");
+  for (const char *q = v; *q; q++) {
+    if (*q == '"' || *q == '\n') continue;      /* cannot survive the format */
+    put(o, *q);
   }
-  if (n < cap) out[n] = '\0';
-  if (quote) n = appendStr(out, cap, n, "\"");
-  return n;
+  if (quote) appendStr(o, "\"");
 }
 
-static size_t appendNum(char *out, size_t cap, size_t n, float v) {
+static void appendNum(DashOut &o, float v) {
   char buf[24];
   fmtFloat(buf, sizeof(buf), v);
-  return appendStr(out, cap, n, buf);
+  appendStr(o, buf);
 }
 
-static size_t appendInt(char *out, size_t cap, size_t n, long v) {
+static void appendInt(DashOut &o, long v) {
   char buf[24];
   snprintf(buf, sizeof(buf), "%ld", v);
-  return appendStr(out, cap, n, buf);
+  appendStr(o, buf);
 }
+
+static void serialize(const DashConfig &c, DashOut &o);
 
 size_t dashSerialize(const DashConfig &c, char *out, size_t cap) {
   if (!out || cap == 0) return 0;
-  size_t n = 0;
   out[0] = '\0';
+  DashOut o{out, cap, 0, 0, 0};
+  serialize(c, o);
+  return o.n;
+}
 
-  n = appendStr(out, cap, n,
+/* One slice, and the exact total through `total`. Call with out = nullptr to
+ * measure without writing anything. */
+size_t dashSerializeWindow(const DashConfig &c, char *out, size_t cap,
+                           size_t skip, size_t *total) {
+  if (out && cap) out[0] = '\0';
+  DashOut o{out, out ? cap : 0, skip, 0, 0};
+  serialize(c, o);
+  if (total) *total = o.pos;
+  return o.n;
+}
+
+static void serialize(const DashConfig &c, DashOut &o) {
+  appendStr(o,
       "# Dual CAN Logger dashboard\n"
       "#\n"
       "# Written by the logger, and safe to edit by hand: put this file on the\n"
@@ -462,115 +499,112 @@ size_t dashSerialize(const DashConfig &c, char *out, size_t cap) {
       "\n"
       "version 1\n"
       "grid ");
-  n = appendInt(out, cap, n, c.cols);
-  n = appendStr(out, cap, n, " ");
-  n = appendInt(out, cap, n, c.rows);
-  n = appendStr(out, cap, n, "\npoll ");
-  n = appendInt(out, cap, n, c.pollMs);
-  n = appendStr(out, cap, n, "\n");
+  appendInt(o, c.cols);
+  appendStr(o, " ");
+  appendInt(o, c.rows);
+  appendStr(o, "\npoll ");
+  appendInt(o, c.pollMs);
+  appendStr(o, "\n");
   /* One line per bus that has an answer, and the bus= token written only when
    * it is not bus 1 - the same rule the cells and setpoints follow, so a
    * single-bus setup round trips to exactly the file it came from. */
   for (uint8_t b = 0; b < CAN_BUSES; b++) {
     if (!c.role[b][0]) continue;
-    n = appendStr(out, cap, n, "role ");
-    n = appendValue(out, cap, n, c.role[b]);
+    appendStr(o, "role ");
+    appendValue(o, c.role[b]);
     if (b) {
-      n = appendStr(out, cap, n, " bus=");
-      n = appendInt(out, cap, n, (uint32_t)(b + 1));
+      appendStr(o, " bus=");
+      appendInt(o, (uint32_t)(b + 1));
     }
-    n = appendStr(out, cap, n, "\n");
+    appendStr(o, "\n");
   }
   const uint8_t cells = dashCellCount(c);
   bool any = false;
   for (uint8_t i = 0; i < cells; i++) {
     const DashCell &d = c.cell[i];
     if (!dashCellUsed(d)) continue;
-    if (!any) { n = appendStr(out, cap, n, "\n"); any = true; }
+    if (!any) { appendStr(o, "\n"); any = true; }
 
-    n = appendStr(out, cap, n, "cell ");
-    n = appendInt(out, cap, n, i);
-    n = appendStr(out, cap, n, " widget=");
-    n = appendStr(out, cap, n, dashWidgetName(d.widget));
-    n = appendStr(out, cap, n, " sig=");
-    n = appendValue(out, cap, n, d.ref);
+    appendStr(o, "cell ");
+    appendInt(o, i);
+    appendStr(o, " widget=");
+    appendStr(o, dashWidgetName(d.widget));
+    appendStr(o, " sig=");
+    appendValue(o, d.ref);
     /* Written only when it is not the default, so a single-bus layout round
      * trips to exactly the file it came from and the diff of a saved layout
      * shows what actually changed. */
-    if (d.bus) { n = appendStr(out, cap, n, " bus=");
-                 n = appendInt(out, cap, n, d.bus + 1); }
+    if (d.bus) { appendStr(o, " bus=");
+                 appendInt(o, d.bus + 1); }
 
-    if (d.label[0]) { n = appendStr(out, cap, n, " label=");
-                      n = appendValue(out, cap, n, d.label); }
-    if (d.unit[0])  { n = appendStr(out, cap, n, " unit=");
-                      n = appendValue(out, cap, n, d.unit); }
+    if (d.label[0]) { appendStr(o, " label=");
+                      appendValue(o, d.label); }
+    if (d.unit[0])  { appendStr(o, " unit=");
+                      appendValue(o, d.unit); }
 
-    n = appendStr(out, cap, n, " lo=");  n = appendNum(out, cap, n, d.lo);
-    n = appendStr(out, cap, n, " hi=");  n = appendNum(out, cap, n, d.hi);
+    appendStr(o, " lo=");  appendNum(o, d.lo);
+    appendStr(o, " hi=");  appendNum(o, d.hi);
 
-    if (d.dec != 255) { n = appendStr(out, cap, n, " dec=");
-                        n = appendInt(out, cap, n, d.dec); }
-    if (d.flags & DF_HAS_WARN) { n = appendStr(out, cap, n, " warn=");
-                                 n = appendNum(out, cap, n, d.warn); }
-    if (d.flags & DF_HAS_CRIT) { n = appendStr(out, cap, n, " crit=");
-                                 n = appendNum(out, cap, n, d.crit); }
-    if (d.flags & DF_LOW_BAD)  { n = appendStr(out, cap, n, " lowbad=1"); }
+    if (d.dec != 255) { appendStr(o, " dec=");
+                        appendInt(o, d.dec); }
+    if (d.flags & DF_HAS_WARN) { appendStr(o, " warn=");
+                                 appendNum(o, d.warn); }
+    if (d.flags & DF_HAS_CRIT) { appendStr(o, " crit=");
+                                 appendNum(o, d.crit); }
+    if (d.flags & DF_LOW_BAD)  { appendStr(o, " lowbad=1"); }
 
-    n = appendStr(out, cap, n, "\n");
+    appendStr(o, "\n");
   }
 
   any = false;
   for (uint8_t i = 0; i < TX_MAX_COMMANDS; i++) {
     const TxCommand &t = c.tx[i];
     if (!txCommandUsed(t)) continue;
-    if (!any) { n = appendStr(out, cap, n, "\n"); any = true; }
+    if (!any) { appendStr(o, "\n"); any = true; }
 
-    n = appendStr(out, cap, n, "send ");
-    n = appendInt(out, cap, n, i);
-    n = appendStr(out, cap, n, " label=");
-    n = appendValue(out, cap, n, t.label);
-    if (t.bus) { n = appendStr(out, cap, n, " bus=");
-                 n = appendInt(out, cap, n, t.bus + 1); }
+    appendStr(o, "send ");
+    appendInt(o, i);
+    appendStr(o, " label=");
+    appendValue(o, t.label);
+    if (t.bus) { appendStr(o, " bus=");
+                 appendInt(o, t.bus + 1); }
 
     if (t.kind == TXK_RAW) {
       char buf[24];
       snprintf(buf, sizeof(buf), " id=0x%lX", (unsigned long)t.id);
-      n = appendStr(out, cap, n, buf);
-      if (t.ext) n = appendStr(out, cap, n, " ext=1");
-      n = appendStr(out, cap, n, " data=");
+      appendStr(o, buf);
+      if (t.ext) appendStr(o, " ext=1");
+      appendStr(o, " data=");
       for (uint8_t k = 0; k < t.len; k++) {
         snprintf(buf, sizeof(buf), "%02X", t.data[k]);
-        n = appendStr(out, cap, n, buf);
+        appendStr(o, buf);
       }
-      if (t.len == 0) n = appendStr(out, cap, n, "\"\"");
+      if (t.len == 0) appendStr(o, "\"\"");
     } else {
-      n = appendStr(out, cap, n, " sig=");
-      n = appendValue(out, cap, n, t.ref);
-      if (t.unit[0]) { n = appendStr(out, cap, n, " unit=");
-                       n = appendValue(out, cap, n, t.unit); }
-      n = appendStr(out, cap, n, " lo=");     n = appendNum(out, cap, n, t.lo);
-      n = appendStr(out, cap, n, " hi=");     n = appendNum(out, cap, n, t.hi);
-      n = appendStr(out, cap, n, " step=");   n = appendNum(out, cap, n, t.step);
-      n = appendStr(out, cap, n, " preset="); n = appendNum(out, cap, n, t.preset);
-      if (t.dec != 255) { n = appendStr(out, cap, n, " dec=");
-                          n = appendInt(out, cap, n, t.dec); }
-      n = appendStr(out, cap, n, " style=");
-      n = appendStr(out, cap, n, dashInputName(t.style));
-      if (t.choices[0]) { n = appendStr(out, cap, n, " choices=");
-                          n = appendValue(out, cap, n, t.choices); }
+      appendStr(o, " sig=");
+      appendValue(o, t.ref);
+      if (t.unit[0]) { appendStr(o, " unit=");
+                       appendValue(o, t.unit); }
+      appendStr(o, " lo=");     appendNum(o, t.lo);
+      appendStr(o, " hi=");     appendNum(o, t.hi);
+      appendStr(o, " step=");   appendNum(o, t.step);
+      appendStr(o, " preset="); appendNum(o, t.preset);
+      if (t.dec != 255) { appendStr(o, " dec=");
+                          appendInt(o, t.dec); }
+      appendStr(o, " style=");
+      appendStr(o, dashInputName(t.style));
+      if (t.choices[0]) { appendStr(o, " choices=");
+                          appendValue(o, t.choices); }
     }
-    if (t.muxSel[0]) { n = appendStr(out, cap, n, " msel=");
-                       n = appendValue(out, cap, n, t.muxSel);
-                       n = appendStr(out, cap, n, " mxc=");
-                       n = appendInt(out, cap, n,
-                                     t.muxCode < 0 ? 0 : t.muxCode); }
-    if (t.cyclicMs) { n = appendStr(out, cap, n, " cyclic=");
-                      n = appendInt(out, cap, n, t.cyclicMs); }
+    if (t.muxSel[0]) { appendStr(o, " msel=");
+                       appendValue(o, t.muxSel);
+                       appendStr(o, " mxc=");
+                       appendInt(o, t.muxCode < 0 ? 0 : t.muxCode); }
+    if (t.cyclicMs) { appendStr(o, " cyclic=");
+                      appendInt(o, t.cyclicMs); }
 
-    n = appendStr(out, cap, n, "\n");
+    appendStr(o, "\n");
   }
-
-  return n;
 }
 
 /* ==========================================================================

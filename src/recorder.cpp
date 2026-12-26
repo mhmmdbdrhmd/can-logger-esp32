@@ -1,4 +1,13 @@
 #include "recorder.h"
+uint32_t intWatchdogKicks();
+#include <driver/gpio.h>   /* gpio_pullup_en - see sdSpiBegin() */
+#include <Preferences.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include "soc/dport_reg.h"
+#endif
+static const char *const kCanPhase[9] = { "?", "waiting", "drain", "flags",
+                                          "tx", "coboot", "sdo", "bookkeeping",
+                                          "woke" };   /* the per-boot recording counter lives in NVS */
 #include "config.h"
 #include "logger.h"
 #include "decode.h"
@@ -7,12 +16,18 @@
 #include "dash.h"
 #include "dashstore.h"
 #include "cantx.h"
+#include "canopen_boot.h"
 #include "psram.h"
 #include "mem.h"
+#include "sdutil.h"
 
 #include <SPI.h>
+#include <esp_timer.h>
+#include <dirent.h>
+#include <strings.h>
+#include <sys/time.h>
+#include <time.h>
 #include <SD.h>
-#include "sdutil.h"
 
 RecStatus     g_rec;
 QueueHandle_t g_frameQueue = nullptr;
@@ -46,9 +61,78 @@ static uint32_t s_lastStatusMs = 0;
 static uint32_t s_framesAtLastStatus[CAN_BUSES] = { 0, 0 };
 static uint32_t s_irqAtLastStatus[CAN_BUSES]    = { 0, 0 };
 static uint32_t s_loopAtLastStatus = 0;
+static uint8_t  s_loopStarvedSaid  = 0;
 
+/* ==========================================================================
+ *  What the run cost, accumulated so the run can report on ITSELF.
+ *
+ *  Nobody should have to sit and watch a counter. Every figure the profile
+ *  line prints once a second is also summed here, and at the end of an
+ *  experiment the firmware prints a verdict block into exp_N.log and onto the
+ *  serial port - means, worsts, whether a frame was lost, and a plain sentence
+ *  saying which of those matters.
+ *
+ *  Means as well as worsts on purpose: a worst-case figure alone cannot tell a
+ *  board that is comfortable and hiccupped once from a board that is saturated
+ *  the whole time, and those two need opposite fixes.
+ * ======================================================================== */
+struct RunAgg {
+  uint32_t n;
+  uint64_t canSum, writerSum, sdSum, loopSum, idleSum;
+  uint32_t writerMax, sdMax, canMax;
+  uint32_t idleMin;
+  uint32_t loopMin, loopMax;
+  uint64_t loopRateSum;
+  uint64_t rowRateSum;  uint32_t rowRateMax;
+  uint64_t usRowSum;    uint32_t usRowMax;
+  uint32_t usFlushMax;
+  uint32_t blockMin;
+};
+static RunAgg  s_agg;
 static uint32_t s_lostSeen  = 0;   /* frames lost that have been reported     */
 static uint8_t  s_lostSaid  = 0;
+
+static void aggReset() {
+  memset(&s_agg, 0, sizeof(s_agg));
+  s_agg.idleMin  = 1000;
+  s_agg.loopMin  = 0xFFFFFFFFUL;
+  s_agg.blockMin = 0xFFFFFFFFUL;
+  s_lostSeen = 0;
+  s_lostSaid = 0;
+}
+
+/* A Share logs piece in the last 2 s: the loop task was held on purpose. */
+static bool shareRecent() {
+  return g_rec.shareAtMs && (millis() - g_rec.shareAtMs) < 2000;
+}
+
+static void aggSample(uint32_t idlePermille, uint32_t block) {
+  RunAgg &a = s_agg;
+  a.n++;
+  a.canSum    += g_rec.canPermille;
+  a.writerSum += g_rec.writerPermille;
+  a.sdSum     += g_rec.sdPermille;
+  a.loopSum   += g_rec.loopPermille;
+  a.idleSum   += idlePermille;
+
+  if (g_rec.writerPermille > a.writerMax) a.writerMax = g_rec.writerPermille;
+  if (g_rec.sdPermille     > a.sdMax)     a.sdMax     = g_rec.sdPermille;
+  if (g_rec.canPermille    > a.canMax)    a.canMax    = g_rec.canPermille;
+  if (idlePermille         < a.idleMin)   a.idleMin   = idlePermille;
+
+  a.loopRateSum += g_rec.loopRate;
+  if (g_rec.loopRate < a.loopMin && !shareRecent()) a.loopMin = g_rec.loopRate;
+  if (g_rec.loopRate > a.loopMax) a.loopMax = g_rec.loopRate;
+
+  a.rowRateSum += g_rec.rowRate;
+  if (g_rec.rowRate > a.rowRateMax) a.rowRateMax = g_rec.rowRate;
+
+  a.usRowSum += g_rec.usPerRow10;
+  if (g_rec.usPerRow10 > a.usRowMax) a.usRowMax = g_rec.usPerRow10;
+  if (g_rec.usPerFlush > a.usFlushMax) a.usFlushMax = g_rec.usPerFlush;
+
+  if (block < a.blockMin) a.blockMin = block;
+}
 static uint32_t s_wakeAtLastStatus   = 0;
 static bool     s_warnedIntStuck[CAN_BUSES]     = { false, false };
 static uint64_t s_bitsAtLastStatus[CAN_BUSES]   = { 0, 0 };
@@ -56,6 +140,22 @@ static uint64_t s_bitsAtLastStatus[CAN_BUSES]   = { 0, 0 };
 void recorderRequestStart() { s_wantStart = true; s_wantStop = false; }
 void recorderRequestSaveDash() { s_wantDashSave = true; }
 void recorderRequestStop()  { s_wantStop  = true; s_wantStart = false; }
+
+void recorderLogClock(const char *why) {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec < 1704067200) {          /* never set: before 2024 */
+    LOG_LIVE(LVL_INFO, "clock: not set yet (%s) - opening the dashboard on a phone sets it", why);
+    return;
+  }
+  const uint64_t up = (uint64_t)esp_timer_get_time();
+  struct tm t;
+  gmtime_r(&tv.tv_sec, &t);
+  LOG_LIVE(LVL_INFO, "clock (%s): uptime %lu.%06lu s = %04d-%02d-%02d %02d:%02d:%02d.%03ld UTC",
+           why, (unsigned long)(up / 1000000ULL), (unsigned long)(up % 1000000ULL),
+           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec,
+           (long)(tv.tv_usec / 1000));
+}
 bool recorderStartPending() { return s_wantStart; }
 void recorderSignalPowerFail() { s_powerFail = true; }
 
@@ -138,10 +238,28 @@ static void sdBusRecover() {
   }
 }
 
+/* SPIClass::begin() hands the pin to the SPI peripheral with pinMode(INPUT),
+ * which CLEARS the pull-up sdBusRecover() put on it - so from the first byte
+ * on, the card's DO floated whenever the card was not driving it. The SD
+ * driver takes the first byte after a command whose top bit is 0 as the
+ * card's answer, so a floating line is read as a status: the "token error
+ * [13] 0x23" (idle + erase reset + address error, a combination no card
+ * sends) that failed a CMD13 after a perfectly good multi-block write, made
+ * FatFS mark the file handle broken and showed up as "SD write failed".
+ * The SD spec wants DO pulled up; the internal ~45 k is what this board has.
+ * Data is never at stake - CRC is on for every block - only the one-byte
+ * replies are. */
+static void sdSpiBegin() {
+  s_sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  gpio_pullup_en((gpio_num_t)PIN_SD_MISO);
+  gpio_pullup_en((gpio_num_t)PIN_SD_MOSI);
+  gpio_pullup_en((gpio_num_t)PIN_SD_CS);
+}
+
 /* ------------------------------------------------------------------------ */
 bool recorderBeginSD() {
   sdBusRecover();
-  s_sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  sdSpiBegin();
 
   /* Try progressively slower clocks before giving up.
    *
@@ -202,7 +320,7 @@ bool recorderBeginSD() {
       s_sdSpi.end();
       delay(SETTLE_MS[r]);  /* let the card settle before re-clocking it */
       sdBusRecover();       /* and clear anything the failed attempt left */
-      s_sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+      sdSpiBegin();
     }
     if (!mounted && r + 1 < ROUNDS) {
       LOG_LIVE(LVL_WARN, "no SD card after round %u - waiting %u ms and trying "
@@ -454,16 +572,12 @@ static void loadOneDbc(uint8_t bus, const char *path) {
              (unsigned long)(mm.freeNow / 1024),
              (unsigned long)(mm.largest / 1024));
   }
-  /* The per-entry costs too, in bytes: they are what a desk tool needs to
-   * predict this board's heap from a .dbc, and they change with name_max. */
   LOG_FILE(LVL_INFO, "CAN%u dbc: version='%s' values=%u lineErrors=%u inexact=%u "
-                     "caps=%u/%u/%u bytes=%lu name_max=%u entry=%u/%u/%u",
+                     "caps=%u/%u/%u bytes=%lu",
            busNo, db.version, (unsigned)db.valCount,
            (unsigned)db.lineErrors, (unsigned)db.inexact,
            (unsigned)db.msgCap, (unsigned)db.sigCap,
-           (unsigned)db.valCap, (unsigned long)dbcBytes(db),
-           (unsigned)db.nameMax, (unsigned)dbcBytesPerMessage(),
-           (unsigned)dbcBytesPerSignal(), (unsigned)dbcBytesPerValue());
+           (unsigned)db.valCap, (unsigned long)dbcBytes(db));
 
   if (db.overflow) {
     /* Now genuinely rare: it means the file exceeded the DBC_MAX_* ceilings in
@@ -478,11 +592,6 @@ static void loadOneDbc(uint8_t bus, const char *path) {
              (unsigned)DBC_MAX_MESSAGES, (unsigned)DBC_MAX_SIGNALS,
              (unsigned long)(memStat().freeNow / 1024));
   }
-  if (db.skipped) {
-    LOG_LIVE(LVL_WARN, "%u definition(s) in %s were readable but did not fit "
-                       "and were skipped - the map is incomplete, not corrupt",
-             (unsigned)db.skipped, path);
-  }
   if (db.lineErrors) {
     LOG_LIVE(LVL_WARN, "%u line(s) of %s could not be parsed - see the .log",
              (unsigned)db.lineErrors, path);
@@ -491,9 +600,8 @@ static void loadOneDbc(uint8_t bus, const char *path) {
     /* Said out loud, because the cost is invisible until somebody matches CSV
      * rows against the source DBC by name and quietly gets none. */
     LOG_LIVE(LVL_WARN, "%u name(s) are longer than %u characters and are cut "
-                       "short in the CSV - export the setup bundle with a "
-                       "larger name_max, which abbreviates them instead",
-             (unsigned)db.nameClipped, (unsigned)(db.nameMax - 1));
+                       "short in the CSV - raise DBC_NAME_MAX in dbc.h",
+             (unsigned)db.nameClipped, (unsigned)(DBC_NAME_MAX - 1));
   }
 }
 
@@ -523,70 +631,206 @@ void recorderLoadDbc() {
   }
 }
 
-/* Empties the frame queue without recording anything, still counting each
- * frame for the dashboard. Called between the card operations that start a
- * recording: the writer is the queue's only reader, and those operations are
- * slow enough to fill it. On a card holding a few dozen files the start took
- * 1.5 s - 512 frames at 350/s - and what arrived after that was dropped. A
- * frame taken here belongs to no recording, so nothing is lost: a recording
- * begins when its file is ready, not when it was asked for. */
-static void drainUnrecorded() {
-  if (!g_frameQueue) return;
-  CanFrame f;
-  while (xQueueReceive(g_frameQueue, &f, 0) == pdTRUE) {
-    const uint8_t fb = (f.bus < CAN_BUSES) ? f.bus : 0;
-    if (!f.tx) busObserve(g_bus[fb], f, &g_dbc[fb]);
-  }
-}
-
 /* Lowest free index: 1.csv, 2.csv, ... A slot counts as taken if either the
- * .csv or the .log exists, so the pair always shares a number. Every lookup is
- * a directory search on the card, so the queue is drained between them. */
-static uint16_t nextFileIndex() {
-  char a[20], b[20], c[20];
-  for (uint16_t i = 1; i < 10000; i++) {
-    drainUnrecorded();
-    snprintf(a, sizeof(a), "/%u.csv",  i);
-    snprintf(b, sizeof(b), "/%u.log",  i);
-    snprintf(c, sizeof(c), "/%u.meta", i);
-    if (!SD.exists(a) && !SD.exists(b) && !SD.exists(c)) return i;
-  }
-  return 0;
+ * .csv or the .log exists, so the pair always shares a number. */
+/* v2.1.54: one folder per recording - /rec0005/ holds 5.csv, 5.log, 5.meta
+ * and that recording's 4 GB continuation files (6.csv ... - numbers stay
+ * unique across the card, so the next recording is then /rec0007/).
+ * v2.1.50-v2.1.53 used folders of 100 (/rec00, /rec01): a FAT directory never
+ * shrinks and creating a file scans every slot of its directory, so the root
+ * must not fill with files. One folder per recording adds one root entry per
+ * recording - a third of the three files the root took before v2.1.50 - and
+ * the folder is made before the recording starts, never during a rollover.
+ * Older /recNN folders and root files stay where they are and still count
+ * for numbering. */
+
+/* "39.csv" from "/rec00/39.csv": what a .meta calls the files beside it. */
+static const char *baseName(const char *path) {
+  const char *s = strrchr(path, '/');
+  return s ? s + 1 : path;
 }
 
-/* ------------------------------------------------------------------------ */
+static void recDirName(char *out, size_t cap, uint16_t idx) {
+  snprintf(out, cap, "/rec%04u", (unsigned)idx);
+}
+
+/* Highest N in any N.csv / N.log / N.meta in one directory. */
+static uint16_t highestIn(const char *vfsPath) {
+  uint16_t hi = 0;
+  DIR *d = opendir(vfsPath);
+  if (!d) return 0;
+  struct dirent *e;
+  while ((e = readdir(d)) != nullptr) {
+    const char *n = e->d_name;
+    char *end = nullptr;
+    const unsigned long v = strtoul(n, &end, 10);
+    if (end == n || v == 0 || v >= 10000) continue;
+    if (strcasecmp(end, ".csv") && strcasecmp(end, ".log") && strcasecmp(end, ".meta")) continue;
+    if (v > hi) hi = (uint16_t)v;
+  }
+  closedir(d);
+  return hi;
+}
+
+/* One past the highest number used anywhere: the root (recordings from before
+ * v2.1.50), every old /recNN folder (v2.1.50-53) and the per-recording
+ * /recNNNN folders (v2.1.54). Numbers are never reused, so a file name alone
+ * says which recording it is, wherever it is copied to. A /recNNNN folder is
+ * numbered by its name and only the highest one is opened (it may hold that
+ * recording's continuation files), so finding the next number costs the same
+ * with 10 recordings or 2000. Names only (readdir), no per-candidate lookups. */
+static uint16_t nextFileIndex() {
+  uint16_t hi = highestIn("/sd");
+  uint16_t topDir = 0;
+  DIR *d = opendir("/sd");
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+      const char *n = e->d_name;
+      if (strncasecmp(n, "rec", 3)) continue;
+      const size_t len = strlen(n);
+      char *end = nullptr;
+      const unsigned long v = strtoul(n + 3, &end, 10);
+      if (end == n + 3 || *end) continue;
+      if (len == 5) {                       /* /recNN - folders of 100 */
+        char p[24];
+        snprintf(p, sizeof(p), "/sd/%s", n);
+        const uint16_t h = highestIn(p);
+        if (h > hi) hi = h;
+      } else if (len == 7 && v > 0 && v < 10000) {   /* /recNNNN - one recording */
+        if (v > topDir) topDir = (uint16_t)v;
+      }
+    }
+    closedir(d);
+  } else {
+    LOG_LIVE(LVL_WARN, "file index: cannot list the card root");
+  }
+  if (topDir) {
+    if (topDir > hi) hi = topDir;
+    char p[24];
+    snprintf(p, sizeof(p), "/sd/rec%04u", (unsigned)topDir);
+    const uint16_t h = highestIn(p);
+    if (h > hi) hi = h;
+  }
+  return hi + 1 < 10000 ? (uint16_t)(hi + 1) : 0;
+}
+
+bool recorderLogFolder(char *out, size_t cap) {
+  if (g_rec.logName[0]) {
+    const char *slash = strrchr(g_rec.logName, '/');
+    if (slash && slash != g_rec.logName) {
+      const size_t n = (size_t)(slash - g_rec.logName);
+      if (n + 1 > cap) return false;
+      memcpy(out, g_rec.logName, n);
+      out[n] = '\0';
+      return true;
+    }
+  }
+  uint16_t top = 0;
+  DIR *d = opendir("/sd");
+  if (!d) return false;
+  struct dirent *e;
+  while ((e = readdir(d)) != nullptr) {
+    const char *n = e->d_name;
+    if (strncasecmp(n, "rec", 3) || strlen(n) != 7) continue;
+    char *end = nullptr;
+    const unsigned long v = strtoul(n + 3, &end, 10);
+    if (end != n + 3 && !*end && v > top && v < 10000) top = (uint16_t)v;
+  }
+  closedir(d);
+  if (!top) return false;
+  snprintf(out, cap, "/rec%04u", (unsigned)top);
+  return true;
+}
+/* Close the CSV and open it again for appending - taken from upstream
+ * dual-can-logger-esp32 (e288b11, bdc26c7), where it was found on the bench.
+ *
+ * FatFS remembers a failed write on the open file and refuses every later
+ * write to it, for good - while the .log beside it, a different open file,
+ * carries on normally. That is how one card hiccup at minute 7 turned 129.csv
+ * into a file that stopped growing at 17.4 MB with `lost 0` on the status
+ * line for the next 16 minutes. A fresh open clears it; the card itself does
+ * not need remounting. */
 #if SD_FAULT_TEST_AT_KB
 static bool s_faultDone = false;
 #endif
 
-/* Close the CSV and open it again for appending.
- *
- * FatFS remembers a failed write on the open file and refuses every later
- * write to it, for good - while the .log beside it, a different open file,
- * carries on normally. On the bench that turned one card hiccup at 4 min 30 s
- * into a recording that silently stopped growing for the remaining five
- * minutes, with `lost 0` on the status line. A fresh open clears it. */
+/* The .csv and .log stay open for the whole recording, and Arduino gives each
+ * open file a 4096-byte stdio buffer: 8 KB of heap held all the time. The CSV
+ * is already staged in s_buf and written in SD_BLOCK_BYTES blocks, which
+ * stdio passes straight through, so that buffer only ever held log lines.
+ * memtrace caught it as 4096x2 under the writer at a boot low of 9.0 KB
+ * (Wi-Fi 16.5 KB + the laptop's first requests 13.5 KB on top). One sector
+ * is enough to batch log lines. */
+#ifndef SD_FILE_BUF
+#define SD_FILE_BUF 512
+#endif
+static File openRec(const char *path, const char *mode) {
+  File f = SD.open(path, mode);
+  if (f) f.setBufferSize(SD_FILE_BUF);   /* before the first write, or it is ignored */
+  return f;
+}
+
 static bool reopenCsv() {
   s_csv.close();
-  s_csv = SD.open(g_rec.csvName, FILE_APPEND);
+  s_csv = openRec(g_rec.csvName, FILE_APPEND);
   return (bool)s_csv;
 }
 
 /* Bytes of the CSV the card holds, as far as the writer knows. The recovery
- * below measures the file against it. */
+ * measures the file against it - see sdResume(). */
 static uint64_t s_onCard = 0;
+static void rolloverCsv();
+/* esp_us at which the current recording began. A frame stamped earlier was
+ * left in the queue from before it: after power-on the CAN task runs ~20 s
+ * before the writer does, the 256-frame queue fills, and recording 205 opened
+ * with those 256 frames - 0.8 s of data from 19 s earlier that also became
+ * t_us = 0, shifting every timestamp in the file. They are skipped and counted. */
+static uint64_t s_recStartUs = 0;
+/* CSV rows are held back until the first CANopen bring-up has finished: the
+ * bring-up puts the node into PRE-OPERATIONAL and it stops producing for
+ * ~0.23 s,
+ * a hole at ~1.1 s into every recording. Held frames are not written (the
+ * .log has the whole bring-up); t_us keeps counting from the recording's
+ * start, so the first row is at ~1.35 s, not 0. Bounded by CSV_HOLD_MAX_MS. */
+static bool     s_csvHold = false;
+/* What each controller ENDED UP doing, not what config.h asked for - with
+ * CANn_AUTODETECT they differ, and the sidecar is what a reader trusts long
+ * after nobody remembers the build settings. */
+static void fillMetaBuses(MetaBus *mb) {
+  for (uint8_t b = 0; b < CAN_BUSES; b++) {
+    const BusHealth &h = g_rec.bus[b];
+    mb[b].bitrateKbps = h.bitrateKbps;
+    mb[b].crystalMHz  = h.crystalMHz;
+    mb[b].listenOnly  = h.listenOnly;
+    mb[b].present     = h.present;
+    /* Assumed unless a search actually confirmed it. A detection that ran and
+     * FAILED counts as assumed, which is the whole point of the distinction. */
+    mb[b].fromConfig  = !(h.autoDetect && h.autoFound);
+  }
+}
 
+static void rollAbort(bool removeFiles);
+static uint32_t s_rollRetryMs = 0;
+
+/* ------------------------------------------------------------------------ */
 static void flushBuffer(bool force) {
   if (!s_used) return;
   if (!force && s_used < SD_BLOCK_BYTES) return;
-  if (!s_csv) { s_used = 0; return; }
+  if (!s_csv && g_rec.recording) (void)reopenCsv();     /* a reopen that failed earlier */
+  if (!s_csv) {
+    if (g_rec.recording) { g_rec.sdError = true; g_rec.sdLostBytes += s_used; }  /* never silent */
+    s_used = 0;
+    return;
+  }
+
 
 #if SD_FAULT_TEST_AT_KB
+  /* Bench test of the recovery below, as upstream does it: part of the block
+   * reaches the card, then the handle refuses writes as after a real fault.
+   * An odd number of bytes, so a recovery that rewrites them breaks a row. */
   if (!s_faultDone && g_rec.bytes >= (uint64_t)SD_FAULT_TEST_AT_KB * 1024ULL) {
     s_faultDone = true;
-    /* The way it happened on the bench: part of the block reaches the card
-     * before the write fails. 29 bytes then; an odd number here, so a
-     * recovery that writes them twice breaks a row where it shows. */
     const size_t part = (s_used > 131) ? 131 : 0;
     s_csv.write((const uint8_t *)s_buf, part);
     s_csv.flush();
@@ -597,48 +841,52 @@ static void flushBuffer(bool force) {
 #endif
 
   const uint32_t t0 = micros();
-  size_t n = s_csv.write((const uint8_t *)s_buf, s_used);
+  g_rec.sdBusy = 1;
+  size_t         n  = s_csv.write((const uint8_t *)s_buf, s_used);
+  g_rec.sdBusy = 0;
+  const uint32_t dt = micros() - t0;
 
   if (n != s_used) {
+    g_rec.sdError = true;
     g_rec.sdWriteFails++;
+    g_rec.sdFailAtS  = recorderElapsedMs() / 1000UL;
+    g_rec.sdFailWant = (uint32_t)s_used;
+    g_rec.sdFailGot  = (uint32_t)n;
+    g_rec.sdFailUs   = dt;
     const bool again = reopenCsv();
     if (again) {
-      /* Continue from where the FILE ends, not from what write() reported -
-       * see sdResume(). size() is exact here: nothing has been written through
-       * this handle yet. */
+      /* Continue from where the FILE ends, not from what write() reported:
+       * FatFS writes whole sectors as it goes, so a block can fail after part
+       * of it is already on the card, and rewriting it duplicates those bytes
+       * mid-row. size() is exact here - nothing has gone through this handle. */
       const SdResume r = sdResume(s_onCard, s_csv.size(), s_used);
       if (r.lostBefore) {
-        g_rec.sdError      = true;
-        g_rec.sdBytesLost += (uint32_t)r.lostBefore;
+        g_rec.sdLostBytes += r.lostBefore;
         s_onCard   -= r.lostBefore;
         g_rec.bytes = (g_rec.bytes > r.lostBefore) ? g_rec.bytes - r.lostBefore : 0;
       }
       s_csv.write((const uint8_t *)s_buf + r.done, s_used - r.done);
-
-      /* And measure again rather than trust this write either. The flush
-       * commits the length, which is what size() reads. */
+      /* Measure again rather than trust this write either. */
       s_csv.flush();
       const uint64_t now = s_csv.size();
       n = (now <= s_onCard) ? 0
         : (now - s_onCard > s_used) ? s_used : (size_t)(now - s_onCard);
     }
-    if (n != s_used) {
-      g_rec.sdError = true;
-      g_rec.sdBytesLost += (uint32_t)(s_used - n);
+    if (n == s_used) {
+      g_rec.sdRecoveries++;
+    } else {
+      g_rec.sdLostBytes += (s_used - n);
     }
     LOG_LIVE(n == s_used ? LVL_WARN : LVL_ERROR,
-             "SD write failed at %lu KB of %s; reopened it %s - %s%lu KB not "
-             "recorded so far",
+             "SD write failed at %lu KB of %s: %lu/%lu B in %lu ms; %s - %lu/%lu recovered, %lu KB lost",
              (unsigned long)(g_rec.bytes / 1024ULL), g_rec.csvName,
-             again ? "and wrote the block" : "- COULD NOT reopen it",
-             n == s_used ? "recovered, " : "",
-             (unsigned long)(g_rec.sdBytesLost / 1024UL));
-    if (n != s_used && !again) {
-      LOG_LIVE(LVL_ERROR, "card full or removed?");
-    }
+             (unsigned long)g_rec.sdFailGot, (unsigned long)g_rec.sdFailWant,
+             (unsigned long)(g_rec.sdFailUs / 1000UL),
+             again ? "reopened, block rewritten" : "COULD NOT reopen - card full or removed?",
+             (unsigned long)g_rec.sdRecoveries, (unsigned long)g_rec.sdWriteFails,
+             (unsigned long)(g_rec.sdLostBytes / 1024ULL));
   }
-  const uint32_t dt = micros() - t0;
-  s_onCard    += n;
+  s_onCard += n;
   g_rec.bytes += n;
   g_rec.writeCount++;
   g_rec.sdBusyUs += dt;       /* a SUBSET of writerBusyUs - see recorder.h */
@@ -648,6 +896,10 @@ static void flushBuffer(bool force) {
              (unsigned)s_used, (unsigned long)dt);
   }
   s_used = 0;
+
+  /* The buffer is empty here, so the switch below can use it for the new
+   * file's legend and header without touching a single row. */
+  if (g_rec.recording) rolloverCsv();
 }
 
 /* Pushes the RAM buffer out AND commits the metadata, which is the part that
@@ -657,14 +909,160 @@ static void flushBuffer(bool force) {
 static void syncToCard() {
   flushBuffer(true);
   const uint32_t t0 = micros();
+  g_rec.sdBusy = 2;
   if (s_csv) s_csv.flush();
   if (s_log) s_log.flush();
+  g_rec.sdBusy = 0;
   const uint32_t dt = micros() - t0;
 
   g_rec.syncCount++;
   g_rec.sdBusyUs += dt;       /* the commit is card time too, not decode time */
   if (dt > g_rec.syncMaxUs) g_rec.syncMaxUs = dt;
   s_lastSyncMs = millis();
+}
+
+/* Continue the running recording in the next CSV file (see SD_ROLLOVER_BYTES).
+ *
+ * Runs in the writer, after a block has gone out and s_buf is empty. Frames
+ * keep arriving meanwhile and the queue holds only ~0.7 s of them (256 at
+ * 350/s), so nothing here may block for long. The first version did the whole
+ * switch in one go - scan for a free number, create the file, write its
+ * legend and header, close the old one - and dropped 108 frames doing it.
+ *
+ * So the new file is PREPARED ahead of the limit, one small step per block
+ * written (8 a second), and the switch at the limit is only "close the old
+ * file, carry on in the new one". The .log is not split: one recording, one
+ * log, which names every file. */
+#define ROLL_PREP_BYTES (16ULL * 1000000ULL)   /* start preparing this far ahead */
+enum RollStage : uint8_t { RS_IDLE, RS_FIND, RS_OPEN, RS_META, RS_HDR, RS_READY };
+static RollStage s_roll = RS_IDLE;
+static uint16_t  s_rollIdx = 0, s_rollTry = 0;
+static File      s_rollFile;
+static char      s_rollCsv[24], s_rollMeta[24];
+/* This recording's folder. Its rollover files go there too, so no folder is
+ * ever created while frames are arriving. */
+static char      s_recDir[12] = "";
+static uint32_t  s_rollStepMaxMs = 0;
+
+static void rollAbort(bool removeFiles) {
+  if (s_roll >= RS_META) {
+    s_rollFile.close();
+    if (removeFiles) { SD.remove(s_rollCsv); SD.remove(s_rollMeta); }
+  }
+  s_roll = RS_IDLE;
+}
+
+static void rolloverCsv() {
+  if (s_roll == RS_IDLE) {
+    if (s_onCard + ROLL_PREP_BYTES < (uint64_t)SD_ROLLOVER_BYTES) return;
+    if (s_rollRetryMs && millis() - s_rollRetryMs < 10000UL) return;
+    s_roll = RS_FIND;
+    s_rollIdx = (uint16_t)(g_rec.fileIndex + 1);
+    s_rollTry = 0;
+    s_rollStepMaxMs = 0;
+    return;
+  }
+  /* A step only starts with the queue nearly empty, so even a slow one has
+   * the whole queue (~0.7 s) to stand in for it. */
+  if (s_roll != RS_READY && g_frameQueue && uxQueueMessagesWaiting(g_frameQueue) > 16) return;
+  /* v2.1.54: and only in the first 300 ms after a sync. Bench, 5.csv engine-
+   * start trace: a prep step (83 ms) ran, the 1 s sync (93 ms) followed it
+   * straight away, the burst (2,700 frames/s) filled the 512-frame queue in
+   * those ~180 ms and 16 frames were dropped. Right after a sync, the next
+   * one is ~0.7 s away and the queue drains in between. */
+  if (s_roll != RS_READY && (millis() - s_lastSyncMs) > 300) return;
+  const uint32_t t0 = millis();
+  const uint8_t stageBefore = s_roll;
+  switch (s_roll) {
+    case RS_FIND: {
+      /* ONE directory lookup per step. A name that is not there costs a scan
+       * of the whole root directory, ~120 ms with ~580 files on the card;
+       * three in one step took 377 ms and lost 45 frames. */
+      static uint8_t which = 0;
+      char nm[24];
+      snprintf(s_rollCsv,  sizeof(s_rollCsv),  "%s/%u.csv",  s_recDir, s_rollIdx);
+      snprintf(s_rollMeta, sizeof(s_rollMeta), "%s/%u.meta", s_recDir, s_rollIdx);
+      snprintf(nm, sizeof(nm), which == 0 ? "%s/%u.csv" : which == 1 ? "%s/%u.meta" : "%s/%u.log",
+               s_recDir, s_rollIdx);
+      const bool taken = SD.exists(nm);
+      if (!taken && which < 2) { which++; break; }
+      which = 0;
+      if (!taken) {
+        s_roll = RS_OPEN;
+      } else if (++s_rollTry >= 20 || s_rollIdx >= 9999) {
+        s_roll = RS_IDLE;
+        s_rollRetryMs = millis();
+        LOG_LIVE(LVL_ERROR, "none of the 20 file numbers after %s is free - "
+                            "still writing to it, retrying in 10 s", g_rec.csvName);
+      } else {
+        s_rollIdx++;
+      }
+      break;
+    }
+    case RS_OPEN:
+      s_rollFile = openRec(s_rollCsv, FILE_WRITE);
+      if (s_rollFile) {
+        s_roll = RS_META;
+      } else {
+        s_roll = RS_IDLE;
+        s_rollRetryMs = millis();
+        LOG_LIVE(LVL_ERROR, "cannot create %s - still writing to %s, retrying in 10 s",
+                 s_rollCsv, g_rec.csvName);
+      }
+      break;
+    case RS_META: {
+      File meta = SD.open(s_rollMeta, FILE_WRITE);
+      if (meta) {
+        MetaBus mb[CAN_BUSES];
+        fillMetaBuses(mb);
+        const size_t mn = metaJson(s_buf, sizeof(s_buf), baseName(s_rollCsv),
+                                   baseName(g_rec.logName), g_dbc, mb);
+        if (mn) meta.write((const uint8_t *)s_buf, mn);
+        meta.close();
+      } else {
+        LOG_LIVE(LVL_WARN, "cannot create %s - %s will have no legend of its own "
+                           "(the first file's .meta applies)", s_rollMeta, s_rollCsv);
+      }
+      s_roll = RS_HDR;
+      break;
+    }
+    case RS_HDR: {
+      const size_t hdr = csvColumnHeader(s_buf, sizeof(s_buf));
+      if (hdr) s_rollFile.write((const uint8_t *)s_buf, hdr);
+      s_rollFile.flush();
+      s_roll = RS_READY;
+      break;
+    }
+    case RS_READY: {
+      if (s_onCard < (uint64_t)SD_ROLLOVER_BYTES) return;
+      char oldName[sizeof(g_rec.csvName)];
+      memcpy(oldName, g_rec.csvName, sizeof(oldName));
+      const uint64_t oldBytes = s_onCard;
+      s_csv.close();
+      s_csv = s_rollFile;
+      s_rollFile = File();
+      s_onCard = s_csv.size();
+      strncpy(g_rec.csvName,  s_rollCsv,  sizeof(g_rec.csvName));
+      strncpy(g_rec.metaName, s_rollMeta, sizeof(g_rec.metaName));
+      g_rec.fileIndex = s_rollIdx;
+      g_rec.rollovers++;
+      s_roll = RS_IDLE;
+      s_rollRetryMs = 0;
+      const uint32_t dt = millis() - t0;
+      LOG_LIVE(LVL_INFO, "%s closed at %lu MB (FAT32 limit ahead) - the recording "
+                         "continues in %s, same log, nothing stopped (switch %lu ms, "
+                         "slowest prep step %lu ms)",
+               oldName, (unsigned long)(oldBytes / 1000000ULL), g_rec.csvName,
+               (unsigned long)dt, (unsigned long)(dt > s_rollStepMaxMs ? dt : s_rollStepMaxMs));
+      return;
+    }
+    default: break;
+  }
+  const uint32_t dt = millis() - t0;
+  if (dt > s_rollStepMaxMs) s_rollStepMaxMs = dt;
+  if (dt >= 50)
+    LOG_LIVE(LVL_WARN, "rollover prep: step %u (0 find,1 open,2 meta,3 header) of %s took %lu ms",
+             (unsigned)stageBefore - 1, s_rollCsv, (unsigned long)dt);
 }
 
 static void startRecording() {
@@ -674,25 +1072,35 @@ static void startRecording() {
     return;
   }
 
+
+  const uint32_t idxT0 = millis();
   const uint16_t idx = nextFileIndex();
+  const uint32_t idxMs = millis() - idxT0;
+  LOG_LIVE(LVL_INFO, "file index %u found in %lu ms", (unsigned)idx, (unsigned long)idxMs);
   if (!idx) { LOG_LIVE(LVL_ERROR, "cannot start: no free file index"); return; }
 
-  snprintf(g_rec.csvName,  sizeof(g_rec.csvName),  "/%u.csv",  idx);
-  snprintf(g_rec.logName,  sizeof(g_rec.logName),  "/%u.log",  idx);
-  snprintf(g_rec.metaName, sizeof(g_rec.metaName), "/%u.meta", idx);
+  recDirName(s_recDir, sizeof(s_recDir), idx);
+  if (!SD.exists(s_recDir) && !SD.mkdir(s_recDir)) {
+    LOG_LIVE(LVL_ERROR, "cannot create folder %s", s_recDir);
+    return;
+  }
+  snprintf(g_rec.csvName,  sizeof(g_rec.csvName),  "%s/%u.csv",  s_recDir, idx);
+  snprintf(g_rec.logName,  sizeof(g_rec.logName),  "%s/%u.log",  s_recDir, idx);
+  snprintf(g_rec.metaName, sizeof(g_rec.metaName), "%s/%u.meta", s_recDir, idx);
 
-  /* What a recording itself costs the heap, step by step: open files carry
-   * buffers, and the web server competes for the same memory. */
-  memLog(LVL_INFO, true, "recording, before opening files");
-  s_csv = SD.open(g_rec.csvName, FILE_WRITE);
+  s_csv = openRec(g_rec.csvName, FILE_WRITE);
   if (!s_csv) { LOG_LIVE(LVL_ERROR, "cannot create %s", g_rec.csvName); return; }
-  s_onCard = 0;
-  drainUnrecorded();
-  memLog(LVL_INFO, true, "recording, the .csv open");
 
-  s_log = SD.open(g_rec.logName, FILE_WRITE);
-  drainUnrecorded();
-  memLog(LVL_INFO, true, "recording, the .log open");
+  /* A fault belongs to the recording it happened in. Left set, the previous
+   * file's failure showed as sdErr=1 on a perfectly healthy new recording. */
+  s_onCard           = 0;
+  g_rec.sdError      = false;
+  g_rec.sdWriteFails = 0;
+  g_rec.sdFailAtS = g_rec.sdFailWant = g_rec.sdFailGot = g_rec.sdFailUs = 0;
+  g_rec.sdRecoveries = 0;
+  g_rec.sdLostBytes  = 0;
+
+  s_log = openRec(g_rec.logName, FILE_WRITE);
   if (!s_log) {
     LOG_LIVE(LVL_WARN, "cannot create %s - continuing without the detailed log",
              g_rec.logName);
@@ -714,24 +1122,11 @@ static void startRecording() {
       LOG_LIVE(LVL_WARN, "cannot create %s - the CSV will have no legend",
                g_rec.metaName);
     } else {
-      /* What each controller ENDED UP doing, not what config.h asked for -
-       * with CANn_AUTODETECT they differ, and the sidecar is what a reader
-       * trusts long after nobody remembers the build settings. */
       MetaBus mb[CAN_BUSES];
-      for (uint8_t b = 0; b < CAN_BUSES; b++) {
-        const BusHealth &h = g_rec.bus[b];
-        mb[b].bitrateKbps = h.bitrateKbps;
-        mb[b].crystalMHz  = h.crystalMHz;
-        mb[b].listenOnly  = h.listenOnly;
-        mb[b].present     = h.present;
-        /* Assumed unless a search actually confirmed it. A detection that ran
-         * and FAILED counts as assumed, which is the whole point of the
-         * distinction. */
-        mb[b].fromConfig  = !(h.autoDetect && h.autoFound);
-      }
+      fillMetaBuses(mb);
       const size_t mn = metaJson(s_buf, sizeof(s_buf),
-                                 g_rec.csvName + 1, g_rec.logName + 1, g_dbc,
-                                 mb);
+                                 baseName(g_rec.csvName), baseName(g_rec.logName),
+                                 g_dbc, mb);
       if (mn) meta.write((const uint8_t *)s_buf, mn);
       else    LOG_LIVE(LVL_WARN, "meta did not fit the buffer - frame map too "
                                  "large for %u bytes", (unsigned)sizeof(s_buf));
@@ -739,7 +1134,6 @@ static void startRecording() {
       meta.close();
     }
   }
-  drainUnrecorded();
 
   const size_t hdr = csvColumnHeader(s_buf, sizeof(s_buf));
   if (hdr) {
@@ -753,8 +1147,6 @@ static void startRecording() {
                        "into rows - read it against %s", g_rec.csvName,
              g_rec.metaName);
   }
-  drainUnrecorded();
-  memLog(LVL_INFO, true, "recording, header written");
 
   s_dec.reset(g_dbc);
   for (uint8_t b = 0; b < CAN_BUSES; b++) {
@@ -764,6 +1156,9 @@ static void startRecording() {
 
   g_rec.fileIndex  = idx;
   g_rec.startMs    = millis();
+  g_rec.rollovers  = 0;
+  s_rollRetryMs    = 0;
+  rollAbort(false);
   g_rec.rows       = 0;
   g_rec.bytes      = hdr;
   g_rec.writeCount = 0;
@@ -771,33 +1166,60 @@ static void startRecording() {
   g_rec.syncCount  = 0;
   g_rec.syncMaxUs  = 0;
   g_rec.powerFail  = false;
-  g_rec.sdWriteFails = 0;
-  g_rec.sdBytesLost  = 0;
-  g_rec.sdError      = false;
-#if SD_FAULT_TEST_AT_KB
-  s_faultDone = false;
-#endif
 
   /* Health counters describe THIS recording. Without this, a single frame lost
    * during boot - before any file existed - would mark every later recording
    * as lossy forever, which trains you to ignore the one number that matters.
    * Lifetime totals are preserved separately for the detailed log. */
-  g_rec.lifeDropped += g_rec.queueDropped;
-  g_rec.queueDropped = 0;
   g_rec.queuePeak    = 0;
   g_rec.drainMaxUs   = 0;
-  g_rec.drainGapMaxUs = 0;     /* per recording, like the other peaks */
-  g_rec.txMaxUs       = 0;
-  g_rec.gapOverruns   = 0;
-  s_lostSeen = 0;
-  s_lostSaid = 0;
+  /* The run reports on itself when it ends, so its accumulators start here
+   * with the recording rather than with the boot. */
+  aggReset();
+  s_loopStarvedSaid = 0;
+
+  g_rec.settled       = (REC_SETTLE_MS == 0);
+  g_rec.settleDropped = 0;
+  g_rec.settleOvf = 0;
+  g_rec.settleDrainUs = 0;
   for (uint8_t b = 0; b < CAN_BUSES; b++) {
     BusHealth &h = g_rec.bus[b];
     h.lifeOverflow   += h.canOvfFramesMin;
     h.canOvfEvents    = 0;
     h.canOvfFramesMin = 0;
     h.canIntfSticky   = 0;
+    h.canRxErrs       = 0;
+    h.intLowRescues   = 0;
   }
+
+  /* The recording begins HERE, with its files open and ready. Everything still
+   * in the queue is older than that - after a power-on, 0.7 s of boot traffic
+   * that filled it while the writer did not exist yet, plus whatever arrived
+   * while the files were being opened (~1 s with ~965 files in the root). It
+   * is thrown away and counted as "before the start", not written:
+   *  - written, it became t_us = 0 and shifted every timestamp (205: 19 s);
+   *  - left in place, the queue was full when the recording began and new
+   *    frames had nowhere to go (206: 7 lost; 209, emptied at the top of this
+   *    function instead, still overflowed while the files opened: 157 lost).
+   * Emptied here, all 256 places are free from the first frame on, and the
+   * drop counter starts at the same moment, so anything lost is counted. */
+  s_recStartUs = (uint64_t)esp_timer_get_time();
+  g_rec.staleSkipped = 0;
+  {
+    CanFrame stale;
+    while (xQueueReceive(g_frameQueue, &stale, 0) == pdTRUE) g_rec.staleSkipped++;
+  }
+  g_rec.lifeDropped += g_rec.queueDropped;
+  g_rec.queueDropped = 0;
+
+  s_dec.setEpoch(s_recStartUs);
+  recorderLogClock("at recording start");
+  g_rec.heldBack = 0;
+  s_csvHold = coBootPending();
+  LOG_LIVE(LVL_INFO, "CSV time base: t_us 0 = uptime %lu.%06lu s (the recording start)%s",
+           (unsigned long)(s_recStartUs / 1000000ULL),
+           (unsigned long)(s_recStartUs % 1000000ULL),
+           s_csvHold ? "; rows held until the CANopen bring-up is done" : "");
   g_rec.recording  = true;
 
   uint8_t mapped = 0;
@@ -825,39 +1247,24 @@ static void stopRecording() {
            g_rec.csvName, (unsigned long)g_rec.rows,
            (unsigned long)(g_rec.bytes / 1024ULL), (unsigned long)secs);
   LOG_FILE(LVL_INFO, "summary: dropped=%lu queuePeak=%lu writes=%lu "
-                     "maxWrite=%lu us drainMax=%lu us sdWriteFails=%lu "
-                     "sdBytesLost=%lu",
-           (unsigned long)g_rec.queueDropped, (unsigned long)g_rec.queuePeak,
+                     "maxWrite=%lu us drainMax=%lu us",
+           (unsigned long)(g_rec.queueDropped + g_rec.settleDropped), (unsigned long)g_rec.queuePeak,
            (unsigned long)g_rec.writeCount, (unsigned long)g_rec.writeMaxUs,
-           (unsigned long)g_rec.drainMaxUs, (unsigned long)g_rec.sdWriteFails,
-           (unsigned long)g_rec.sdBytesLost);
-  if (g_rec.sdBytesLost) {
-    LOG_LIVE(LVL_ERROR, "%s is INCOMPLETE: %lu KB of rows could not be written "
-                        "to the card", g_rec.csvName,
-             (unsigned long)((g_rec.sdBytesLost + 1023UL) / 1024UL));
-  }
-  /* In bytes, against what an inbound connection needs: "1 KB" printed for
-   * both 1024 and 2307 hid exactly the difference between a dashboard that
-   * answers and one that refuses to connect. */
-  const MemStat ms = memStat();
-  LOG_FILE(LVL_INFO, "summary rx: gapMax=%lu us txMax=%lu us | heap since boot: "
-                     "lowBlock=%lu B (%s %u B a connection needs) allocFail=%lu",
-           (unsigned long)g_rec.drainGapMaxUs, (unsigned long)g_rec.txMaxUs,
-           (unsigned long)ms.lowBlock,
-           ms.lowBlock >= MEM_CONN_BYTES ? "above the" : "BELOW the",
-           (unsigned)MEM_CONN_BYTES, (unsigned long)memAllocFailures());
+           (unsigned long)g_rec.drainMaxUs);
   for (uint8_t b = 0; b < CAN_BUSES; b++) {
     const BusHealth &h = g_rec.bus[b];
     LOG_FILE(LVL_INFO, "summary CAN%u: frames=%lu ovfEvents=%lu ovfFrames>=%lu "
-                       "undecoded=%lu sticky=%lu",
+                       "undecoded=%lu sticky=%lu isrClears=%lu intLowRescues=%lu",
              (unsigned)(b + 1), (unsigned long)h.framesRx,
              (unsigned long)h.canOvfEvents, (unsigned long)h.canOvfFramesMin,
-             (unsigned long)g_bus[b].undecoded, (unsigned long)h.canIntfSticky);
+             (unsigned long)g_bus[b].undecoded, (unsigned long)h.canIntfSticky,
+             (unsigned long)h.isrFlagClears, (unsigned long)h.intLowRescues);
   }
 
   logService();                 /* make sure the closing lines reach the file */
   logAttachFile(nullptr);
 
+  rollAbort(true);      /* a half-prepared next file is not left behind */
   if (s_csv) { s_csv.flush(); s_csv.close(); }
   if (s_log) { s_log.flush(); s_log.close(); }
 
@@ -877,6 +1284,7 @@ static void emergencyStop() {
   logService();               /* get that line into the .log while it is open */
 
   flushBuffer(true);
+  rollAbort(false);
   if (s_csv) { s_csv.flush(); s_csv.close(); }
   if (s_log) { s_log.flush(); s_log.close(); }
   logAttachFile(nullptr);
@@ -903,9 +1311,36 @@ static void busStatusTick(uint8_t b, uint32_t now, uint32_t dt) {
   h.frameRate = (uint32_t)(((uint64_t)(h.framesRx - s_framesAtLastStatus[b])
                             * 1000ULL) / (dt ? dt : 1));
   s_framesAtLastStatus[b] = h.framesRx;
-  h.canOk = (now - h.lastFrameMs) < CAN_ALIVE_TIMEOUT_MS;
+  /* Signed: the CAN task runs at a higher priority on this core and can set
+   * lastFrameMs to a LATER millisecond than `now` (taken before this call).
+   * Unsigned, that wrapped to ~4e9 and read as "no frame for 49 days" - the
+   * "NO CAN TRAFFIC ON EITHER BUS" lines of v2.1.14, about one every 5 min
+   * at 350 frames/s, with every frame accounted for. */
+  const uint32_t last = h.lastFrameMs;
+  h.canOk = (int32_t)(now - last) < (int32_t)CAN_ALIVE_TIMEOUT_MS;
 
   busTick(g_bus[b], dt);
+
+  /* Error flags but no frames: something is on the wire and this controller
+   * cannot read it - almost always the wrong bit rate (or crystal). Said once,
+   * because "no traffic" alone looks exactly like an unplugged cable. */
+  {
+    static uint32_t s_stickyAt[CAN_BUSES] = { 0, 0 };
+    static bool     s_hinted[CAN_BUSES]   = { false, false };
+    /* the counter restarts at each recording start: no false burst then */
+    const uint32_t  errs = (h.canRxErrs >= s_stickyAt[b]) ? h.canRxErrs - s_stickyAt[b] : 0;
+    s_stickyAt[b] = h.canRxErrs;
+    /* Not "no frames": at a wrong rate a listen-only controller hands over
+     * garbage frames as well (see autoBitrateService in app.cpp). */
+    if (errs >= 20 && !s_hinted[b]) {
+      s_hinted[b] = true;
+      LOG_LIVE(LVL_ERROR,
+        "CAN%u: receive errors on %lu passes in the last second - something is "
+        "transmitting that this controller cannot read cleanly. Most likely "
+        "the bit rate: CAN%u is at %lu kbit/s.",
+        busNo, (unsigned long)errs, busNo, (unsigned long)h.bitrateKbps);
+    }
+  }
 
   /* Interrupt-path health, measured rather than assumed. */
   h.irqRate = (uint32_t)(((uint64_t)(h.irqCount - s_irqAtLastStatus[b])
@@ -938,22 +1373,227 @@ static void busStatusTick(uint8_t b, uint32_t now, uint32_t dt) {
   }
 }
 
+/* Draw the line between starting up and running.
+ *
+ * Everything before this point had a live bus arriving into a file that was
+ * still being opened, and the card's first writes are its slowest. Those costs
+ * are real but they are not what the health counters are for, so they are
+ * reported once, in full, and then the counters restart. */
+static void settleTick() {
+  if (g_rec.settled || !g_rec.recording) return;
+  if ((millis() - g_rec.startMs) < REC_SETTLE_MS) return;
+
+  g_rec.settled       = 1;
+  g_rec.settleDropped = g_rec.queueDropped;
+  g_rec.settleDrainUs = g_rec.drainMaxUs;
+  g_rec.settleOvf     = 0;
+  for (uint8_t b = 0; b < CAN_BUSES; b++) {
+    g_rec.settleOvf += g_rec.bus[b].canOvfFramesMin;
+    g_rec.bus[b].canOvfFramesMin = 0;
+  }
+
+  if (g_rec.staleSkipped)
+    LOG_LIVE(LVL_INFO, "startup: %lu frame(s) queued before the recording began "
+             "were left out of the file (older than its start)",
+             (unsigned long)g_rec.staleSkipped);
+  const uint32_t lost = g_rec.settleDropped + g_rec.settleOvf;
+  if (lost || g_rec.settleDrainUs) {
+    LOG_LIVE(lost ? LVL_INFO : LVL_DEBUG,
+             "startup settled after %u ms: %lu frame(s) lost while the file was "
+             "opening, worst capture pass %lu us. Counters restart from zero "
+             "now - anything reported after this happened while running.",
+             (unsigned)REC_SETTLE_MS, (unsigned long)lost,
+             (unsigned long)g_rec.settleDrainUs);
+  }
+
+  g_rec.queueDropped = 0;
+  g_rec.queuePeak    = 0;
+  g_rec.drainMaxUs   = 0;
+  g_rec.writeMaxUs   = 0;
+  /* The startup transmits - the CANopen bring-up in particular - happen in
+   * this window. Clearing these here is what makes the figures afterwards
+   * describe steady running rather than the bring-up. */
+  g_rec.drainGapMaxUs = 0;
+  g_rec.txMaxUs       = 0;
+  g_rec.gapOverruns   = 0;
+}
+
+
+
+
+/* ==========================================================================
+ *  The run's own report.
+ *
+ *  Printed when an experiment ends, into exp_N.log AND onto the serial port,
+ *  so the result of a run does not depend on anybody having watched it happen.
+ *  Fixed shape, one fact per line, and a closing sentence that says which fact
+ *  is the one that matters.
+ *
+ *  The verdict rules are deliberately blunt and are stated here rather than
+ *  left to interpretation:
+ *
+ *    lost frames        -> nothing else matters. A configuration that drops
+ *                          frames has already failed at the only job the
+ *                          firmware has, whatever the dashboard was doing.
+ *    web loop starved   -> the recording is fine and the web server is not
+ *                          being scheduled. Look at what is holding core 1.
+ *    core 1 saturated   -> both are at risk; the headroom is gone.
+ *    otherwise          -> this configuration carried the load.
+ * ======================================================================== */
+
 static void statusTick() {
   const uint32_t now = millis();
   const uint32_t dt  = now - s_lastStatusMs;
   if (dt < STATUS_PERIOD_MS) return;
   s_lastStatusMs = now;
 
-  /* Once per recording, when it has settled: the heap the web server is left
-   * with while the recording runs, which is lower than at "ready". */
-  static uint16_t s_settledFor = 0;
-  if (g_rec.recording && s_settledFor != g_rec.fileIndex &&
-      now - g_rec.startMs >= 5000) {
-    s_settledFor = g_rec.fileIndex;
-    memLog(LVL_INFO, true, "recording, 5 s in");
+  for (uint8_t b = 0; b < CAN_BUSES; b++) busStatusTick(b, now, dt);
+
+  /* A controller overflow, with what the CAN task knew when it found it.
+   * The gap is the time nothing was draining before that pass: long means
+   * the task was held off (interrupts or the scheduler), short means the
+   * frames came faster than one pass could take them. */
+  {
+    static uint32_t said = 0;
+    const uint32_t seen = g_rec.ovfSeen;
+    if (seen != said) {
+      LOG_LIVE(LVL_ERROR, "CAN%u controller overflow (#%lu, flags 0x%02X) found at %lu ms: "
+               "nothing drained for %lu us before that pass, woken by %s; that pass "
+               "drained for %lu us, the one before spent %lu us transmitting",
+               (unsigned)(g_rec.ovfBus + 1), (unsigned long)seen, (unsigned)g_rec.ovfFlags,
+               (unsigned long)g_rec.ovfAtMs, (unsigned long)g_rec.ovfGapUs,
+               g_rec.ovfByIrq ? "the interrupt" : "the 20 ms poll (no interrupt came)",
+               (unsigned long)g_rec.ovfDrainUs, (unsigned long)g_rec.ovfPrevTxUs);
+      /* v2.1.54: the rest of the picture, so an overflow names its own cause.
+       * Recording 5 could only show it by elimination. */
+      const uint8_t ob = g_rec.ovfBus;
+      char wk[24];
+      snprintf(wk, sizeof wk, "%s%s%s",
+               (g_rec.ovfWakeMask & 1) ? "CAN1 " : "", (g_rec.ovfWakeMask & 2) ? "CAN2 " : "",
+               g_rec.ovfWakeMask ? "" : "none (poll) ");
+      LOG_LIVE(LVL_ERROR, "CAN%u overflow #%lu detail: pass woken by %sINT low at wake [CAN1 %s, CAN2 %s], "
+               "still low after drain [CAN1 %s, CAN2 %s]; last CAN%u interrupt %lu us before the pass; "
+               "flags cleared this pass 0x%02X (%s%s), CANINTF now 0x%02X, EFLG 0x%02X, REC %u; "
+               "error flags cleared in the interrupt so far %lu, passes that found INT still low %lu",
+               (unsigned)(ob + 1), (unsigned long)seen, wk,
+               (g_rec.ovfIntLowAtWake & 1) ? "yes" : "no", (g_rec.ovfIntLowAtWake & 2) ? "yes" : "no",
+               (g_rec.ovfIntLowAfter & 1) ? "yes" : "no", (g_rec.ovfIntLowAfter & 2) ? "yes" : "no",
+               (unsigned)(ob + 1), (unsigned long)g_rec.ovfIsrAgeUs,
+               (unsigned)g_rec.ovfSticky,
+               (g_rec.ovfSticky & 0x80) ? "MERRF=bus error " : "",
+               (g_rec.ovfSticky & 0x20) ? "ERRIF=error/overflow" : "",
+               (unsigned)g_rec.ovfIntf, (unsigned)g_rec.ovfEflgNow, (unsigned)g_rec.ovfRec,
+               (unsigned long)g_rec.bus[ob].isrFlagClears,
+               (unsigned long)g_rec.bus[ob].intLowRescues);
+      said = seen;
+    }
   }
 
-  for (uint8_t b = 0; b < CAN_BUSES; b++) busStatusTick(b, now, dt);
+  /* v2.1.54: error flags, per bus, once a second when there were any. On a
+   * healthy bus this never prints; recording 5 had 9 such events in 14 min,
+   * and the one that cost frames came with an overflow in the same second. */
+  for (uint8_t b = 0; b < CAN_BUSES; b++) {
+    BusHealth &h = g_rec.bus[b];
+    if (!h.present || !h.flagSecCount) continue;
+    const uint8_t bits = h.flagSecBits;
+    LOG_LIVE(LVL_WARN, "CAN%u: controller error flag raised %lu time(s) this second, bits 0x%02X (%s%s%s), "
+             "%lu cleared by the interrupt so far, %lu pass(es) found INT still low, rx %lu/s",
+             (unsigned)(b + 1), (unsigned long)h.flagSecCount, (unsigned)bits,
+             (bits & 0x80) ? "MERRF=bus error " : "", (bits & 0x20) ? "ERRIF=error/overflow " : "",
+             (bits & 0x5C) ? "other" : "",
+             (unsigned long)h.isrFlagClears, (unsigned long)h.intLowRescues,
+             (unsigned long)h.frameRate);
+    h.flagSecCount = 0;
+    h.flagSecBits  = 0;
+  }
+
+  /* The worst frame wait this second, if it came near an overflow. One line
+   * per second at most, and only when a new worst-of-second crossed the
+   * line, so a healthy run says nothing. */
+  {
+    static uint32_t saidNear = 0;
+    const uint32_t near = g_rec.latNear;
+    if (near != saidNear) {
+      const char *w = g_rec.latNearWeb;
+      LOG_LIVE(LVL_WARN, "CAN wait %lu us (worst %lu) #%lu: frame %u, wake +%lu, idle %lu, ring at sleep %u (oldest %lu us), sd %s, web %s",
+               (unsigned long)g_rec.latNearUs, (unsigned long)g_rec.latMaxUs,
+               (unsigned long)near, (unsigned)g_rec.latNearInPass,
+               (unsigned long)g_rec.latNearWakeUs, (unsigned long)g_rec.latNearIdleUs,
+               (unsigned)g_rec.latNearRing, (unsigned long)g_rec.latNearRingAgeUs,
+               g_rec.latNearSd == 1 ? "write" : g_rec.latNearSd == 2 ? "sync" : "idle",
+               w ? w : "-");
+      uint8_t slow = 2;
+      for (uint8_t i = 2; i < 9; i++) if (g_rec.stepMaxUs[i] > g_rec.stepMaxUs[slow]) slow = i;
+      LOG_LIVE(LVL_WARN, "CAN wait #%lu: slowest step %s %lu us (drain %lu, flags %lu, tx %lu, sdo %lu, coboot %lu)",
+               (unsigned long)near, kCanPhase[slow], (unsigned long)g_rec.stepMaxUs[slow],
+               (unsigned long)g_rec.stepMaxUs[2], (unsigned long)g_rec.stepMaxUs[3],
+               (unsigned long)g_rec.stepMaxUs[4], (unsigned long)g_rec.stepMaxUs[6],
+               (unsigned long)g_rec.stepMaxUs[5]);
+      LOG_LIVE(LVL_WARN, "CAN wait #%lu: core1 longest tick gap %lu us (in %s), preempted ticks %lu (by %s, step %s)",
+               (unsigned long)near, (unsigned long)g_rec.tickGapMaxUs,
+               g_rec.tickGapTask ? pcTaskGetName((TaskHandle_t)g_rec.tickGapTask) : "-",
+               (unsigned long)g_rec.preemptTicks,
+               g_rec.preemptTask ? pcTaskGetName((TaskHandle_t)g_rec.preemptTask) : "-",
+               kCanPhase[g_rec.preemptPhase < 9 ? g_rec.preemptPhase : 0]);
+      LOG_LIVE(LVL_WARN, "CAN wait #%lu: flash ops this second %lu, longest %lu us (%s)",
+               (unsigned long)near, (unsigned long)g_rec.flashSecCount,
+               (unsigned long)g_rec.flashSecMaxUs,
+               g_rec.flashSecTask ? pcTaskGetName((TaskHandle_t)g_rec.flashSecTask) : "-");
+      LOG_LIVE(LVL_WARN, "CAN wait #%lu: irq in %s, core %u, sched %s, yield %s, step %s, woke %lu ticks later, hw %lu",
+               (unsigned long)near,
+               g_rec.latNearTask ? pcTaskGetName((TaskHandle_t)g_rec.latNearTask) : "?",
+               (unsigned)g_rec.latNearCore,
+               g_rec.latNearSchedSusp ? "SUSPENDED" : "running",
+               g_rec.latNearWoken ? "asked" : "NOT asked",
+               kCanPhase[g_rec.latNearPhase < 9 ? g_rec.latNearPhase : 0],
+               (unsigned long)g_rec.latNearTicks,
+               (unsigned long)g_rec.heapWalkMaxUs);
+      saidNear = near;
+    }
+    g_rec.latNearUs   = 0;
+    g_rec.latSecMaxUs = 0;
+    g_rec.heapWalkMaxUs = 0;   /* per second: a lifetime max carried a 15 s boot-time figure */
+    for (uint8_t i = 0; i < 9; i++) g_rec.stepMaxUs[i] = 0;
+#if defined(ARDUINO_ARCH_ESP32)
+    {
+      /* Which core each interrupt source is routed to. 16 = not routed. If
+       * the Wi-Fi MAC interrupt sits on core 1 it competes with the CAN task
+       * on every packet - soak 182 (v2.1.34): 800 us drains, no flash ops,
+       * always while the web server was sending. Logged once, at 30 s. */
+      static bool saidIrq = false;
+      if (!saidIrq && millis() > 30000) {
+        saidIrq = true;
+        LOG_LIVE(LVL_INFO, "irq map: wifi mac core0=%lu core1=%lu, gpio core0=%lu core1=%lu (16 = not routed)",
+                 (unsigned long)(DPORT_REG_READ(DPORT_PRO_MAC_INTR_MAP_REG) & 0x1F),
+                 (unsigned long)(DPORT_REG_READ(DPORT_APP_MAC_INTR_MAP_REG) & 0x1F),
+                 (unsigned long)(DPORT_REG_READ(DPORT_PRO_GPIO_INTERRUPT_MAP_REG) & 0x1F),
+                 (unsigned long)(DPORT_REG_READ(DPORT_APP_GPIO_INTERRUPT_MAP_REG) & 0x1F));
+      }
+    }
+#endif
+    if (g_rec.flashSecCount) {
+      /* Every flash operation freezes the CAN task for its duration. */
+      LOG_LIVE(LVL_WARN, "flash: %lu op(s) this second, longest %lu us (%s), %lu since boot",
+               (unsigned long)g_rec.flashSecCount, (unsigned long)g_rec.flashSecMaxUs,
+               g_rec.flashSecTask ? pcTaskGetName((TaskHandle_t)g_rec.flashSecTask) : "-",
+               (unsigned long)g_rec.flashOps);
+    }
+    g_rec.flashSecCount = 0;
+    g_rec.flashSecMaxUs = 0;
+    g_rec.flashSecTask  = nullptr;
+    if (g_rec.tickGapMaxUs > 1500 || g_rec.preemptTicks) {
+      LOG_LIVE(LVL_WARN, "core1: longest tick gap %lu us (in %s), CAN task preempted on %lu ticks (by %s, step %s)",
+               (unsigned long)g_rec.tickGapMaxUs,
+               g_rec.tickGapTask ? pcTaskGetName((TaskHandle_t)g_rec.tickGapTask) : "-",
+               (unsigned long)g_rec.preemptTicks,
+               g_rec.preemptTask ? pcTaskGetName((TaskHandle_t)g_rec.preemptTask) : "-",
+               kCanPhase[g_rec.preemptPhase < 9 ? g_rec.preemptPhase : 0]);
+    }
+    g_rec.tickGapMaxUs = 0;
+    g_rec.tickGapTask  = nullptr;
+    g_rec.preemptTicks = 0;
+    g_rec.preemptTask  = nullptr;
+  }
 
   g_rec.wakeRate = (uint32_t)(((uint64_t)(g_rec.wakeCount - s_wakeAtLastStatus)
                                * 1000ULL) / (dt ? dt : 1));
@@ -1057,7 +1697,21 @@ static void statusTick() {
    * only figure here that answers "how much more can this carry". */
   const uint32_t busyAll = g_rec.canPermille + g_rec.writerPermille
                          + g_rec.loopPermille;
-  const uint32_t idlePermille = (busyAll < 1000) ? (1000 - busyAll) : 0;
+  g_rec.idleSpanPermille = (busyAll < 1000) ? (1000 - busyAll) : 0;
+  uint32_t idlePermille = g_rec.idleSpanPermille;
+#if defined(ARDUINO_ARCH_ESP32)
+  {
+    static uint32_t t0 = 0, i0 = 0, u0 = 0, j0 = 0;
+    const uint32_t t = g_rec.ticks1, i = g_rec.idleTicks1;
+    if (t != t0) idlePermille = (uint32_t)(((uint64_t)(i - i0) * 1000ULL) / (t - t0));
+    t0 = t; i0 = i;
+    const uint32_t u = g_rec.ticks0, j = g_rec.idleTicks0;
+    if (u != u0) g_rec.cpu0Permille = 1000u - (uint32_t)(((uint64_t)(j - j0) * 1000ULL) / (u - u0));
+    u0 = u; j0 = j;
+    g_rec.cpu1Permille = 1000u - (idlePermille > 1000u ? 1000u : idlePermille);
+  }
+#endif
+  g_rec.idlePermille = idlePermille;     /* for the System health tile */
 
   char heap[72];
 #if MEM_IN_STATUS_LINE
@@ -1080,13 +1734,31 @@ static void statusTick() {
   snprintf(heap, sizeof(heap), " | web %lu/s", (unsigned long)g_rec.loopRate);
 #endif
 
+  /* Said once, and said as the diagnosis rather than as a number: a collapsed
+   * loop rate is what "the page renders once and then stops" looks like from
+   * inside the firmware, and it is a scheduling fault, not a memory one. */
+  if (g_rec.loopRate < WEB_LOOP_RATE_MIN && !s_loopStarvedSaid && !shareRecent()) {
+    s_loopStarvedSaid = 1;
+    LOG_LIVE(LVL_WARN,
+      "the web server is being STARVED: appLoop() ran %lu times in the last "
+      "second (healthy is a few hundred). handleClient() only runs in that "
+      "loop, at priority 1 on core 1, under the CAN reader (%u) and the writer "
+      "(%u) on the same core - so the browser will time out while the "
+      "recording carries on. Every decoded signal is another CSV row: cut the "
+      "frame map, not the heap.",
+      (unsigned long)g_rec.loopRate,
+      (unsigned)TASK_PRIO_CAN, (unsigned)TASK_PRIO_WRITER);
+  }
+
+  aggSample(idlePermille, memLargestBlock());
+
   /* ---- frames lost, said out loud the first time it happens --------------
    *
    * `lost` is on the status line, but a number on a line nobody is reading is
-   * not a report. This fires once when loss first appears, and
+   * not a report. This fires once, after the startup window has settled, and
    * names the half it came from - because the two halves have opposite causes
    * and opposite fixes. It fires again if the OTHER half starts too. */
-  if (lost > s_lostSeen) {
+  if (g_rec.settled && lost > s_lostSeen) {
     const uint32_t byQueue = g_rec.queueDropped;
     uint32_t byCtrl = 0;
     for (uint8_t b = 0; b < CAN_BUSES; b++) byCtrl += g_rec.bus[b].canOvfFramesMin;
@@ -1107,26 +1779,17 @@ static void statusTick() {
     s_lostSeen = lost;
   }
 
-  /* Right after the file name, and `lost` with it: this line is cut at
-   * LOG_LINE_CHARS, and the two numbers that say whether the recording is
-   * complete must not be the part that is cut. At the end, `lost 69` was
-   * printed as `lost 6` once the bus fields grew. */
-  char sdLost[40] = "";
-  if (g_rec.sdBytesLost) {
-    snprintf(sdLost, sizeof(sdLost), " | SD LOST %lu KB",
-             (unsigned long)((g_rec.sdBytesLost + 1023UL) / 1024UL));
-  }
-
   if (anyOk) {
-    LOG_LIVE(g_rec.sdBytesLost ? LVL_ERROR : (anyStuck ? LVL_WARN : LVL_INFO),
-      "%s | lost %lu%s | %lu rows %lu KB | %s | %s | q=%lu/%u peak=%lu "
-      "drain=%lu us write=%lu us%s",
-      state, (unsigned long)lost, sdLost,
+    LOG_LIVE(anyStuck ? LVL_WARN : LVL_INFO,
+      "%s | %lu rows %lu KB | %s | %s | q=%lu/%u peak=%lu drain=%lu us "
+      "write=%lu us | lost %lu%s",
+      state,
       (unsigned long)g_rec.rows, (unsigned long)(g_rec.bytes / 1024ULL),
       perBus[0], perBus[1],
       (unsigned long)qNow, (unsigned)FRAME_QUEUE_LEN,
       (unsigned long)g_rec.queuePeak, (unsigned long)g_rec.drainMaxUs,
-      (unsigned long)g_rec.writeMaxUs, heap);
+      (unsigned long)g_rec.writeMaxUs,
+      (unsigned long)lost, heap);
   } else {
     /* Counted rather than assumed: with one module fitted, "on either bus" is
      * wrong and sends somebody looking at hardware that is not there. */
@@ -1134,15 +1797,10 @@ static void statusTick() {
     for (uint8_t b = 0; b < CAN_BUSES; b++) if (g_rec.bus[b].present) live++;
 
     if (live > 1) {
-      /* The rates each bus is RUNNING at, not the ones in config.h: with
-       * CANn_AUTODETECT those differ, and a warning that names a rate the
-       * controller is not using sends somebody to change a setting that was
-       * never in play. */
       LOG_LIVE(LVL_WARN, "%s | NO CAN TRAFFIC ON EITHER BUS - check the "
                          "wiring, the bit rates (%u / %u kbit/s) and the "
                          "crystal setting of each module", state,
-               (unsigned)g_rec.bus[0].bitrateKbps,
-               (unsigned)g_rec.bus[1].bitrateKbps);
+               (unsigned)g_rec.bus[0].bitrateKbps, (unsigned)g_rec.bus[1].bitrateKbps);
     } else if (live == 1) {
       const uint8_t only = g_rec.bus[0].present ? 0 : 1;
       LOG_LIVE(LVL_WARN, "%s | NO CAN TRAFFIC on CAN%u (the only controller "
@@ -1174,26 +1832,25 @@ static void statusTick() {
   LOG_FILE(LVL_INFO,
 #endif
     "prof: core1 can=%lu.%lu%% writer=%lu.%lu%% (sd %lu.%lu%%) loop=%lu.%lu%% "
-    "idle=%lu.%lu%% | %lu frames/s x %lu.%lu rows = %lu rows/s @ %lu.%lu us/row "
+    "idle=%lu.%lu%% (span est %lu%%) cpu0=%lu.%lu%% cpu1=%lu.%lu%% wd=%lu | %lu frames/s x %lu.%lu rows = %lu rows/s @ %lu.%lu us/row "
     "| %lu flush/s @ %lu us | web %lu/s%s",
     (unsigned long)(g_rec.canPermille    / 10), (unsigned long)(g_rec.canPermille    % 10),
     (unsigned long)(g_rec.writerPermille / 10), (unsigned long)(g_rec.writerPermille % 10),
     (unsigned long)(g_rec.sdPermille     / 10), (unsigned long)(g_rec.sdPermille     % 10),
     (unsigned long)(g_rec.loopPermille   / 10), (unsigned long)(g_rec.loopPermille   % 10),
     (unsigned long)(idlePermille / 10),         (unsigned long)(idlePermille % 10),
+    (unsigned long)(g_rec.idleSpanPermille / 10),
+    (unsigned long)(g_rec.cpu0Permille / 10), (unsigned long)(g_rec.cpu0Permille % 10),
+    (unsigned long)(g_rec.cpu1Permille / 10), (unsigned long)(g_rec.cpu1Permille % 10),
+    (unsigned long)intWatchdogKicks(),
     (unsigned long)g_rec.frameRateAll,
     (unsigned long)(g_rec.rowsPerFrame10 / 10), (unsigned long)(g_rec.rowsPerFrame10 % 10),
     (unsigned long)g_rec.rowRate,
     (unsigned long)(g_rec.usPerRow10 / 10), (unsigned long)(g_rec.usPerRow10 % 10),
     (unsigned long)g_rec.flushRate, (unsigned long)g_rec.usPerFlush,
-    (unsigned long)g_rec.loopRate, "");
+    (unsigned long)g_rec.loopRate);
 
   /* ---- the detail that only the .log file gets -------------------------- */
-  g_rec.stackFreeWriter = uxTaskGetStackHighWaterMark(nullptr);
-  LOG_FILE(LVL_DEBUG, "stack free: can=%lu of %u writer=%lu of %u loop=%lu B",
-           (unsigned long)g_rec.stackFreeCan, (unsigned)TASK_STACK_CAN,
-           (unsigned long)g_rec.stackFreeWriter, (unsigned)TASK_STACK_WRITER,
-           (unsigned long)g_rec.stackFreeLoop);
   /* Sized to the line the logger actually writes. The old 240-byte buffer only
    * ever bought truncation somewhere less visible: LOG_LINE_CHARS is the real
    * limit and everything past it is dropped by vsnprintf in logger.cpp. */
@@ -1216,16 +1873,27 @@ static void statusTick() {
     if (!h.present) continue;
     LOG_FILE(LVL_DEBUG,
       "health CAN%u: frames=%lu rx=%lu/s ovfEvents=%lu ovfFrames>=%lu "
-      "sticky=%lu INT=%d load=%lu%%",
+      "sticky=%lu last=0x%02X isrClears=%lu intLowRescues=%lu INT=%d load=%lu%%",
       (unsigned)(b + 1), (unsigned long)h.framesRx, (unsigned long)h.frameRate,
       (unsigned long)h.canOvfEvents, (unsigned long)h.canOvfFramesMin,
-      (unsigned long)h.canIntfSticky, (int)h.intLevel,
+      (unsigned long)h.canIntfSticky, (unsigned)h.canIntfLast,
+      (unsigned long)h.isrFlagClears, (unsigned long)h.intLowRescues, (int)h.intLevel,
       (unsigned long)h.busLoadPct);
   }
 
+  /* What starting up cost, kept beside the running figures rather than folded
+   * into them. Written even when it is zero, so its absence from a log means
+   * the build predates REC_SETTLE_MS rather than that nothing happened. */
+  LOG_FILE(LVL_DEBUG,
+    "startup: settleMs=%u lostWhileOpening=%lu worstPass=%lu us",
+    (unsigned)REC_SETTLE_MS,
+    (unsigned long)(g_rec.settleDropped + g_rec.settleOvf),
+    (unsigned long)g_rec.settleDrainUs);
+
   /* drain is the dual-bus number: worst microseconds spent emptying BOTH
    * controllers in one pass. A controller holds two frames, so at 500 kbit/s
-   * anything approaching 200 means the margin is gone.
+   * anything approaching 200 means the margin is gone. Measured only after the
+   * settling window, so it describes steady running.
    *
    * block and lowBlock are here because heap and minHeap on their own were
    * actively misleading. The largest free BLOCK is what decides whether an
@@ -1235,43 +1903,47 @@ static void statusTick() {
    * scattered samples of the number that does, which made the web UI's decay
    * impossible to characterise after the fact. Two more heap_caps calls a
    * second closes that. */
-  /* Three lines, not one. As one line it ran past LOG_LINE_CHARS and was cut
-   * at "minHeap=4288 b", so block, lowBlock and allocFail - the figures this
-   * line was extended for - never reached a single recording.
-   *
-   * gap and tx are the receive path's blind spots: the longest time between
-   * two drains, and the longest pass spent in txService(). A long gap on its
-   * own is not loss - the task sleeps through the quiet part of every cycle -
-   * but a long tx is time the controllers were emptied only by the busy hook. */
-  const MemStat ms = memStat();
   LOG_FILE(LVL_DEBUG,
-    "health: queue=%lu peak=%lu drop=%lu drain=%lu us gap=%lu us tx=%lu us "
-    "wake=%lu/s logDrop=%lu",
+    "health: queue=%lu peak=%lu drop=%lu drain=%lu us wake=%lu/s "
+    "writes=%lu maxWr=%lu us "
+    "syncs=%lu maxSync=%lu us atRisk<=%lu ms logDrop=%lu heap=%lu minHeap=%lu "
+    "block=%lu lowBlock=%lu allocFail=%lu lastFail=%lu maxFail=%lu",
     (unsigned long)qNow, (unsigned long)g_rec.queuePeak,
     (unsigned long)g_rec.queueDropped, (unsigned long)g_rec.drainMaxUs,
-    (unsigned long)g_rec.drainGapMaxUs, (unsigned long)g_rec.txMaxUs,
-    (unsigned long)g_rec.wakeRate, (unsigned long)logDroppedCount());
-  LOG_FILE(LVL_DEBUG,
-    "health sd: writes=%lu maxWr=%lu us syncs=%lu maxSync=%lu us atRisk<=%lu ms",
+    (unsigned long)g_rec.wakeRate,
     (unsigned long)g_rec.writeCount, (unsigned long)g_rec.writeMaxUs,
     (unsigned long)g_rec.syncCount, (unsigned long)g_rec.syncMaxUs,
-    (unsigned long)(millis() - s_lastSyncMs));
-  LOG_FILE(LVL_DEBUG,
-    "health heap: free=%lu minFree=%lu block=%lu lowBlock=%lu allocFail=%lu "
-    "lastFail=%lu maxFail=%lu",
-    (unsigned long)ms.freeNow, (unsigned long)ms.minFree,
-    (unsigned long)ms.largest, (unsigned long)ms.lowBlock,
+    (unsigned long)(millis() - s_lastSyncMs),
+    (unsigned long)logDroppedCount(),
+    (unsigned long)memStat().freeNow, (unsigned long)memStat().minFree,
+    (unsigned long)memStat().largest, (unsigned long)memStat().lowBlock,
     (unsigned long)memAllocFailures(), (unsigned long)memAllocFailLast(),
     (unsigned long)memAllocFailMax());
+  /* The health line above is longer than LOG_LINE_CHARS and loses its heap
+   * figures off the end - 188's 6.9 KB low was unreadable in its own log. So
+   * the heap gets a short line of its own, every second. */
+  {
+    const MemStat ms = memStat();
+    LOG_FILE(LVL_DEBUG, "heap: free=%lu min=%lu block=%lu lowBlock=%lu rst=%lu pauses=%lu paused=%u newDrop=%lu",
+             (unsigned long)ms.freeNow, (unsigned long)ms.minFree,
+             (unsigned long)ms.largest, (unsigned long)ms.lowBlock,
+             (unsigned long)g_rec.webRstCloses, (unsigned long)g_rec.webPauses,
+             (unsigned)g_rec.webPaused, (unsigned long)g_rec.newDropped);
+  }
   /* Its own line, short enough to survive LOG_LINE_CHARS, and LIVE so it
    * reaches the serial capture - the experiments that need it run from a card
    * whose .log cannot be read without reflashing the board to get at it.
    *
-   * Silent until the first failure, then once a second. A counter that prints
-   * "0" every second for forty minutes trains everyone to stop reading it. */
+   * Silent until the first failure, then once per NEW failure. A counter that prints
+   * "0" every second for forty minutes trains everyone to stop reading it, and
+   * one that repeats an unchanged count every second (v2.1.18 and before: five
+   * failures at 01:41 of 166.csv filled the web log for good) does the same.
+   * The 1 Hz health line above still carries the count for the file. */
   {
+    static uint32_t said = 0;
     const uint32_t nf = memAllocFailures();
-    if (nf) {
+    if (nf != said) {
+      said = nf;
       LOG_LIVE(LVL_WARN, "allocFail %lu, last %lu B caps=0x%lx from %s - an "
                          "allocation was REFUSED; the SYN for an inbound "
                          "connection is dropped and the port looks dead",
@@ -1310,7 +1982,7 @@ static void writeDashFile() {
   /* Write to a temporary name and rename over the top. A power cut halfway
    * through a direct write leaves a half-parsed layout on the card that would
    * then be treated as an edit and imported over the good copy in flash. */
-  sdRemoveIfThere(DASH_TMP_PATH);
+  SD.remove(DASH_TMP_PATH);
   File f = SD.open(DASH_TMP_PATH, FILE_WRITE);
   if (!f) {
     free(buf);
@@ -1323,12 +1995,12 @@ static void writeDashFile() {
 
   if (wrote != n) {
     free(buf);
-    sdRemoveIfThere(DASH_TMP_PATH);
+    SD.remove(DASH_TMP_PATH);
     LOG_FILE(LVL_WARN, "short write to %s - the card may be full", DASH_TMP_PATH);
     return;
   }
 
-  sdRemoveIfThere(DASH_PATH);
+  SD.remove(DASH_PATH);
   if (!SD.rename(DASH_TMP_PATH, DASH_PATH)) {
     free(buf);
     LOG_FILE(LVL_WARN, "could not put %s in place", DASH_PATH);
@@ -1471,6 +2143,27 @@ void recorderTask(void *arg) {
         const uint8_t fb = (f.bus < CAN_BUSES) ? f.bus : 0;
         if (!f.tx) busObserve(g_bus[fb], f, &g_dbc[fb]);
         if (!g_rec.recording) continue;
+        if (f.esp_us < s_recStartUs) { g_rec.staleSkipped++; continue; }
+        if (s_csvHold) {
+          const uint64_t done = coBootDoneUs();
+          const uint64_t in   = f.esp_us - s_recStartUs;
+          if (done && f.esp_us >= done) {
+            s_csvHold = false;
+            LOG_LIVE(LVL_INFO, "CSV rows start at t_us=%lu (CANopen bring-up done); "
+                     "%lu frame(s) before it are in the log only",
+                     (unsigned long)in, (unsigned long)g_rec.heldBack);
+          } else if (!done && !coBootPending()) {
+            s_csvHold = false;                 /* no bring-up to wait for */
+          } else if (in > (uint64_t)CSV_HOLD_MAX_MS * 1000ULL) {
+            s_csvHold = false;
+            LOG_LIVE(LVL_WARN, "CANopen bring-up not finished after %u ms - CSV "
+                     "rows start now, at t_us=%lu", (unsigned)CSV_HOLD_MAX_MS,
+                     (unsigned long)in);
+          } else {
+            g_rec.heldBack++;
+            continue;
+          }
+        }
 
         /* Decode straight into the staging buffer. The buffer is oversized by
          * one frame's worth of rows, so this never has to flush mid-frame. */
@@ -1492,6 +2185,7 @@ void recorderTask(void *arg) {
                (unsigned long)g_rec.syncMaxUs);
     }
 
+    settleTick();
     statusTick();
     logService();
 

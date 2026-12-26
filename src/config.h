@@ -98,8 +98,10 @@
  * -------------------------------------------------------------------------*/
 #define CAN_BUSES           2       /* fixed by the pin map above            */
 
+#ifndef CAN1_BITRATE_KBPS
 #define CAN1_BITRATE_KBPS   250     /* 100, 125, 250, 500 or 1000            */
-#define CAN2_BITRATE_KBPS   250
+#endif
+#define CAN2_BITRATE_KBPS   500
 
 /* Crystal soldered on EACH MCP2515 board - check them separately. The common
  * blue "MCP2515 + TJA1050" modules ship with 8 MHz; some clones use 16 MHz.
@@ -163,14 +165,22 @@
  *     node is already acknowledging, and the safe choice on a live machine.
  * Independent per bus, because the two buses are often not in the same state:
  * a diagnostic bus you may drive, a live powertrain bus you may not. */
+#ifndef CAN1_LISTEN_ONLY
 #define CAN1_LISTEN_ONLY    0
-#define CAN2_LISTEN_ONLY    0
+#endif
+#define CAN2_LISTEN_ONLY    1       /* never ACK or send error frames on this bus */
 
 /* Set to 0 to run this firmware on single-bus hardware - the second controller
  * is never probed, no interrupt is attached to PIN_CAN2_INT, and the CSV still
  * carries its bus column (always 1). Useful for a board that has not been
- * rewired yet, and the control case when measuring what the second bus costs. */
+ * rewired yet, and the control case when measuring what the second bus costs.
+ *
+ * Guarded, because the experiment builds set it from platformio: with no second
+ * module fitted, probing it costs a boot-time timeout and a permanent WARN on
+ * every status line. */
+#ifndef CAN2_ENABLED
 #define CAN2_ENABLED        1
+#endif
 
 /* SPI clock for both MCP2515s. The datasheet allows 10 MHz; at 10 MHz a full
  * frame read is ~13 us of clock, and the driver issues it as one block
@@ -196,8 +206,19 @@
  *
  * Either file may be absent. That bus then records raw payload bytes, exactly
  * as a logger with no map at all does. */
+/* Overridable from the build so a diagnostic binary can pin itself to one map
+ * file and the card never has to be swapped between runs. See the experiment
+ * matrix in section 16 and EXPERIMENTS.md: every map lives on the card at once
+ * under its own name, and the build - not the operator - decides which one is
+ * loaded. That removes the one mistake that would invalidate the whole
+ * session, which is running two experiments against the same file by
+ * accident. */
+#ifndef DBC_PATH
 #define DBC_PATH            "/frames.dbc"
+#endif
+#ifndef DBC2_PATH
 #define DBC2_PATH           "/frames2.dbc"
+#endif
 
 /* A frame map uploaded from the web app lands here first and is renamed over
  * its DBC path only once the whole file has arrived. A dropped Wi-Fi connection
@@ -205,20 +226,6 @@
  * already using. */
 #define DBC_TMP_PATH        "/frames.tmp"
 #define DBC2_TMP_PATH       "/frames2.tmp"
-
-/* One file carrying the whole setup: both frame maps, the dashboard layout and
- * the name length the maps were prepared for. If it is on the card it is
- * unpacked at boot over the three loose files - see bundle.h. */
-#define BUNDLE_PATH         "/logger.bundle"
-#define BUNDLE_TMP_PATH     "/logger.tmp"   /* an upload, until it is complete */
-#define BUNDLE_DONE_PATH    "/logger.applied" /* a bundle, once unpacked       */
-
-/* TEST ONLY. Once the CSV passes this many KB, the next write is made to fail
- * the way a card error leaves a file on FatFS - every later write refused -
- * so the recovery can be exercised on a bench. 0 = off; never ship it on. */
-#ifndef SD_FAULT_TEST_AT_KB
-#define SD_FAULT_TEST_AT_KB 0
-#endif
 
 /* CEILINGS on the frame map, not its size.
  *
@@ -232,35 +239,430 @@
  * wrote the other 451 as raw payload, with one line in the CSV header to say
  * so. Nothing about the numbers was wrong for the bus they were chosen for -
  * being fixed at all was the problem. */
+/* Raised for PSRAM builds: a real vendor DBC runs to ~1100 messages and
+ * ~8400 signals, and the old 256/1024 turned that into a 12 % map before
+ * the heap arithmetic below even got a say. These are still only CEILINGS -
+ * they bound the arithmetic and stop a corrupt file asking for a gigabyte.
+ * What is actually allocated is fitted to the memory available, so raising
+ * them costs a board with no PSRAM nothing at all.
+ *
+ * The index types set the hard limit: valFirst and muxSignal are int16_t,
+ * so signals and value descriptors must stay under 32767. */
+/* -D-overridable: experiments/matrix_pin.py caps these to move the
+ * table size in one-signal steps without touching the SD card. */
+#ifndef DBC_MAX_MESSAGES
 #define DBC_MAX_MESSAGES    4096
+#endif
+/* -D-overridable: experiments/matrix_pin.py caps these to move the
+ * table size in one-signal steps without touching the SD card. */
+#ifndef DBC_MAX_SIGNALS
 #define DBC_MAX_SIGNALS     16384
+#endif
 #define DBC_MAX_VALDESC     16384
-/* Raised again after a real vendor map - 1104 messages, 8472 signals - walked
- * straight through 256 / 1024 and was truncated with nothing louder than a
- * "did not fit" line. The heap is what limits a map now (see
- * DBC_HEAP_RESERVE); these only stop a corrupt file asking for the moon. */
-
-/* Lines read from one DBC before the file is treated as runaway. A 3 MB vendor
- * map is about 60 000 lines. */
-#define DBC_MAX_LINES       200000UL
 
 /* Heap the frame map will NOT take, whatever the file asks for.
  *
- * The radio is started BEFORE the maps are read (it needs large contiguous
- * blocks that a freshly loaded map would have cut up), so this reserve only has
- * to cover what comes after: measured with no map loaded, the rest of boot
- * takes about 22.6 KB and the web server's working set about 16 KB.
+ * The map is loaded before the radio starts, so an unbounded map could leave
+ * the Wi-Fi stack with nothing and take the web app down to decode a few more
+ * signals - the wrong trade in both directions. When the file needs more than
+ * the budget allows, the request is scaled down proportionally and the load
+ * reports what it kept, which is the same "map did not fit" path that has
+ * always existed.
  *
- * It was 90000 when the heap gauge read the wrong pool (ESP.getFreeHeap()
- * counts 32-bit-only IRAM that malloc() can never return). Against the real
- * figure 90000 exceeded the whole free heap, the budget came out as zero and
- * EVERY message on both buses was dropped. The loader now reports that case as
- * a configuration error, not as a map that did not fit.
+ * RECALIBRATED, and the old value must not come back. 90000 was chosen against
+ * ESP.getFreeHeap(), which counts the ~41 KB of 32-bit-only IRAM that no map
+ * table can ever be allocated from (UPSTREAM_BUGS.md #17). Once the gauge was
+ * corrected to MALLOC_CAP_8BIT the real free heap at this point turned out to
+ * be 76696 bytes, not 124508 - so `free - 90000` underflowed to ZERO and every
+ * map on every bus was scaled to nothing:
  *
- * When a file needs more than the budget, the request is scaled down
- * proportionally and the load reports what it kept. Frames outside the kept
- * part are still recorded, as raw payload. */
+ *     W frame map wants 18 KB but only 0 KB of internal heap is free
+ *     W CAN2: /frames2_v1.dbc has no BO_ messages - recording raw payload bytes
+ *
+ * which is a dashboard with the right panels and no values in any of them.
+ * Twenty runs of the second matrix were lost to it.
+ *
+ * The new figure is derived, not guessed. Measured on this board, with no map
+ * loaded, both numbers MALLOC_CAP_8BIT:
+ *
+ *     free after Wi-Fi, before the maps   76696      <- the budget is taken here
+ *     free once the server is up          54108      <- what is left at ready
+ *     ---------------------------------------------
+ *     the rest of boot still needs        22588
+ *
+ * plus the web server's working set - the 4 KB /api/status buffer, the 2 KB
+ * page slices, and the lwIP pbufs behind them - call it 16 KB. So
+ *
+ *     22588 + 16000 = 38588  ->  40000
+ *
+ * Deliberately on the permissive side: exceeding it is not a failure, it fits
+ * the map down and says so, and the experiment matrix exists to find where the
+ * real ceiling is rather than have this constant assert one. */
+#ifndef DBC_HEAP_RESERVE
 #define DBC_HEAP_RESERVE    40000UL
+#endif
+
+/* Wall-clock ceiling on sending one response, in milliseconds.
+ *
+ * connected() is not enough on its own. A client that ABANDONS a request
+ * without closing its socket - which is what every HTTP timeout on the far end
+ * does - still reads as connected, while it has stopped draining the window.
+ * WiFiClient::write() answers that by retrying ten times with a one-second
+ * select() each, so a single 2 KB slice can take ten seconds and the 169 KB
+ * page is 83 slices.
+ *
+ * That is not theoretical. Runs 6, 7, 9 and 10 of the second matrix each
+ * reported `appLoop 0/s` - the loop task blocked inside one send for the rest
+ * of the run - while the board went on recording at 350 frames/s. With
+ * handleClient() never called again, nothing accepted new connections, and a
+ * bare TCP connect to port 80 was REFUSED for the remaining two minutes. From
+ * the outside that is indistinguishable from a crash; the board had not
+ * crashed.
+ *
+ * A deadline catches both the closed client and the silent one, and it has to
+ * sit above every send that really succeeds and below anything that would cost
+ * the run. Measured, host side, across the matrices:
+ *
+ *     the 169 KB page, laptop on the same network    1389 - 3924 ms
+ *     /api/dash                                        28 -   55 ms
+ *     /api/signals?bus=2, 14 KB                              204 ms
+ *
+ * 12000 is three times the slowest page that ever arrived, so a genuinely slow
+ * but real client still finishes, while a dead one costs twelve seconds
+ * instead of the 830 the retry budget allows. After it fires the socket is
+ * closed and the next request is served normally - the cost is bounded per
+ * request, not per run.
+ *
+ * Deliberately LONGER than the experiment harness's own 8 s timeout: the host
+ * should be the one to give up on a slow response, and the board's deadline is
+ * the backstop for when the host has already gone. */
+/*  WEB_SEND_MAX_MS - how long one page send may block the server.
+ *
+ *  WAS 12000, AND THAT WAS BACKWARDS. The Arduino WebServer serves ONE client
+ *  at a time, so this is not just a limit on the page - it is how long every
+ *  OTHER request waits. Traced during a collapse:
+ *
+ *      page trace  80 KB in 12002 ms: 13:7K 371:7K 424:1K 1088:1K
+ *      page trace  74 KB in 12087 ms:  8:7K 968:7K 1324:7K 1985:1K
+ *
+ *  A stalled send held the server for twelve seconds while a healthy one takes
+ *  630. The probe's own timeout is EIGHT seconds, and a browser's is similar -
+ *  so every request arriving in that window times out by construction,
+ *  /api/dash included, and the dashboard reads as dead. Then the next page
+ *  request stalls the same way and it never recovers.
+ *
+ *  4000 is under any sane client timeout, so the server gives up before the
+ *  client does and the queue drains. A page that cannot be sent in four
+ *  seconds was not going to arrive: the healthy case is 630 ms. */
+#define WEB_SEND_MAX_MS     4000UL
+
+/*  WEB_PAGE_SLICE / WEB_PAGE_SLICE_PAUSE_MS - how hard the page is pushed.
+ *
+ *  Serving the 169 KB dashboard is what kills the dashboard. Across 12 runs
+ *  where the web server died, the FIRST request to fail was GET / in nine of
+ *  them, and the deaths fall twenty seconds apart - exactly the interval at
+ *  which the probe re-requests it. If death struck at a random moment the
+ *  first casualty would be /api/dash about 70% of the time, because that is
+ *  70% of all requests. It is not.
+ *
+ *  The mechanism: each slice handed to the client becomes a dynamic TX buffer
+ *  in the Wi-Fi driver, and each of those is the same ~2.3 KB allocation an
+ *  inbound connection needs (MEM_CONN_BYTES). Pushed flat out, a dozen are
+ *  outstanding at once and the largest free block falls from 40 KB to 2 KB -
+ *  at which point the next SYN is dropped rather than refused, and the client
+ *  sits through its 1-2-4 second retransmission ladder and times out at 8 s.
+ *
+ *  A pause between slices lets the radio drain instead of queueing. It costs
+ *  the page load, not the recording: 83 slices at 1 ms is 83 ms on a transfer
+ *  that already takes 700.
+ *
+ *  0 = the original behaviour, delay(0) only. */
+#ifndef WEB_PAGE_SLICE
+#define WEB_PAGE_SLICE          2048
+#endif
+/*  WEB_ABORT_ON_ABANDON - discard a page nobody is reading, rather than
+ *  keeping it queued.
+ *
+ *  THE SINGLE MOST IMPORTANT SETTING IN THIS FILE FOR THE DASHBOARD.
+ *
+ *  When a client abandons a 169 KB page - it times out at 8 s, the board is
+ *  busy and the send takes longer - lwIP keeps the unsent remainder queued and
+ *  retransmits it with exponential backoff for minutes. Those buffers come
+ *  from the same pool an inbound TCP connection takes its 2308 bytes from, so
+ *  the board cannot accept anything else. Every later request then times out
+ *  the same way and strands more, and the dashboard never comes back.
+ *
+ *  Two runs of one identical configuration, twenty minutes apart, differing
+ *  only in whether the FIRST page load happened to complete:
+ *
+ *      survived   GET / answered in 685 ms; heap 25K -> 16K, flat for 10 min
+ *      died       GET / abandoned at 8018 ms; heap 22K -> 2K, flat for 10 min
+ *                 and 4.8% of requests served against 100%
+ *
+ *  SO_LINGER with a zero timeout makes the close a RST: the queue is dropped
+ *  and the memory returns at once. Nothing is lost - the response had already
+ *  been abandoned.
+ *
+ *  0 restores the old behaviour, for A/B only. */
+/*  WEB_PAGE_MIN_BLOCK - the largest free block below which the dashboard page
+ *  is refused with a 503 rather than sent.
+ *
+ *  The page is 169 KB and costs tens of kilobytes of Wi-Fi and lwIP buffers
+ *  while it is in flight, out of the same pool an inbound connection needs.
+ *  Starting that send without the room to finish it is what turns a working
+ *  board into one that accepts no connections at all, permanently - measured
+ *  in two runs of one identical configuration, twenty minutes apart:
+ *
+ *      survived   page answered in  685 ms; largest block 25K -> 16K, flat
+ *      died       page abandoned at 8018 ms; 22K ->  2K, flat for ten minutes
+ *
+ *  Whether the send is starved depends on what the SD writer is doing at that
+ *  instant, which no .dbc file can predict. Refusing cheaply removes the bet:
+ *  a 503 leaves the board exactly as it was and the browser retries.
+ *
+ *  12288 sits between the two states - a healthy board in the marginal band
+ *  holds 16 KB steady, a starved one 1-2 KB - so this cannot fire on a board
+ *  that would have served the page successfully. */
+/*  WEB_PAGE_TRACE - record the largest free block DURING a page send.
+ *
+ *  Every threshold tried so far has been checked before the send starts, and
+ *  none of them works, because the block still reads 22-25 KB at that moment
+ *  on a board that is about to collapse to 2 KB. The collapse happens inside
+ *  the send loop, and nothing so far has watched it happen.
+ *
+ *  This samples every eighth slice into a small array - never a log line
+ *  inside the loop, which would cost more than it measures - and prints one
+ *  line afterwards:
+ *
+ *      page trace 169 KB in 690 ms: 0:25K 40:24K 88:23K ... 660:16K
+ *
+ *  Diagnostic only. Off in normal builds. */
+/*  WEB_SEND_SLICE_TIMEOUT_MS - how long ONE write of the page may block.
+ *
+ *  Without this, WEB_SEND_MAX_MS cannot be enforced. The deadline is checked
+ *  between slices, and WiFiClient::write() answers a full send buffer by
+ *  retrying ten times with a one-second select() each - so a single slice can
+ *  block for ten seconds and the deadline is never consulted. Traced:
+ *
+ *      page trace 165 KB in  1386 ms     healthy
+ *      page trace  18 KB in 21006 ms     one stalled slice, 12 s deadline
+ *
+ *  The server handles one client at a time, so that is twenty-one seconds in
+ *  which no other request is answered. The probe gives up after eight, a
+ *  browser sooner. That is the whole of what "the dashboard is dead" has meant.
+ *
+ *  500 ms is generous: a healthy page completes in 630 ms end to end.
+ *  0 leaves the socket as the core sets it, for A/B only. */
+/*  BUNDLE_PATH - one file on the card carrying the whole setup.
+ *
+ *  /frames.dbc, /frames2.dbc and /dash.cfg have to agree with each other: the
+ *  layout names signals as "Message.Signal", so a map whose names were
+ *  shortened, paired with a layout that was not, comes up as a dashboard full
+ *  of "unknown". tools/make_bundle.py packs all three plus the DBC_NAME_MAX
+ *  they were prepared for, and the firmware unpacks it at boot.
+ *
+ *  If a bundle is present it WINS - it is rewritten over the three files on
+ *  every boot. The alternative is a card whose files have drifted from the
+ *  bundle that made them, which is the failure this removes. Delete it to edit
+ *  the files directly again. */
+#define BUNDLE_PATH         "/logger.bundle"
+#define BUNDLE_TMP_PATH     "/logger.tmp"   /* an upload, until it is complete */
+#define BUNDLE_DONE_PATH    "/logger.applied" /* a bundle, once unpacked       */
+
+/*  WEB_PAGE_GZIP - serve the dashboard pre-compressed.
+ *
+ *  Serving the page is what kills the dashboard. The server handles ONE client
+ *  at a time, so a stalled send blocks every other request for as long as it
+ *  lasts - traced at 12002 ms and 21006 ms, against clients that give up after
+ *  8000. Everything else in that window fails, /api/dash included, and that is
+ *  what has read as "the board is dead" throughout.
+ *
+ *  Four attempts to manage the stall all failed, and all four had the same
+ *  shape: they tried to handle a 170 KB transfer better. This makes the
+ *  transfer smaller - 170397 bytes to 51989, 3.3x - which shrinks the blocked
+ *  window by the same factor.
+ *
+ *  The bytes are compressed in flash by tools/gen_page_gz.py; the board only
+ *  sets a header. run_tests.sh checks the generated header still matches
+ *  webpage.cpp, so it cannot go stale.
+ *
+ *  0 serves the page uncompressed, for A/B only. */
+/*  WIFI_STATIC_BUFFERS - who owns the radio's buffers, the driver or the map.
+ *
+ *  The mechanism behind the dashboard dying is not in this firmware. The
+ *  Arduino core overrides the SDK's buffer configuration in WiFiGeneric.cpp:
+ *
+ *      if (!WiFiGenericClass::useStaticBuffers()) {
+ *          cfg.static_rx_buf_num  = 4;    cfg.dynamic_rx_buf_num = 32;
+ *          cfg.tx_buf_type        = 1;    cfg.static_tx_buf_num  = 0;
+ *          cfg.cache_tx_buf_num   = 4;
+ *      }
+ *
+ *  Dynamic buffers come out of the same heap the DBC tables live in, one per
+ *  packet, and Espressif's own documentation says plainly that this is how a
+ *  system runs out of memory. So a large frame map does not merely leave the
+ *  web server less room - it can leave the RADIO unable to buffer an arriving
+ *  packet. The refused allocation is 2308 bytes every time, and a dropped
+ *  packet that happens to be an inbound SYN is lost rather than refused: the
+ *  client retransmits at 1, 2 and 4 seconds and gives up at 8, while the board
+ *  sits at 40% idle answering nothing. See UPSTREAM_BUGS.md #28.
+ *
+ *  Setting this to 1 calls WiFi.useStaticBuffers(true) before the radio is
+ *  first touched, so the block above is skipped and the configuration stays as
+ *  WIFI_INIT_CONFIG_DEFAULT() built it from the framework's sdkconfig:
+ *
+ *                    core's override     sdkconfig default
+ *      static rx           4                    8
+ *      dynamic rx         32                   32
+ *      tx type             1 (dynamic)          0 (STATIC)
+ *      static tx           0                    8
+ *      cache tx            4                   16
+ *
+ *  BE CLEAR ABOUT WHAT THIS DOES AND DOES NOT DO. It doubles the static
+ *  receive buffers and moves the whole transmit path off the shared heap. It
+ *  does NOT reduce dynamic_rx_buf_num: that lives in sdkconfig, which belongs
+ *  to the precompiled framework, so changing it means building the framework
+ *  from source. This is the largest measure available short of that, and it is
+ *  a partial one.
+ *
+ *  It costs heap up front, at netBegin(), which is BEFORE the frame map is
+ *  read - so the map is fitted to what is left rather than competing with the
+ *  radio for it later. The boot ladder in the log shows the exact price: watch
+ *  "before Wi-Fi" against "after Wi-Fi, before the frame maps".
+ *
+ *  DO NOT reintroduce the earlier approach of stopping and re-initialising the
+ *  driver to set these counts directly. It hangs the board: the core creates
+ *  the netifs and registers its event handlers around its own esp_wifi_init()
+ *  and tracks that in a private flag, so a teardown from outside leaves it
+ *  holding pointers into a driver that no longer exists. setup() never
+ *  returns, loop() never runs, and since logService() drains the log queue
+ *  from loop() the serial capture is empty - which makes it look like a dead
+ *  board rather than a bad call. It cost two experiment runs.
+ *
+ *  MEASURED ON THIS BOARD, AND THIS IS WHY IT DEFAULTS TO 0.
+ *
+ *  One boot of each arm, same map, same everything else:
+ *
+ *                              core's override    useStaticBuffers(true)
+ *      block before Wi-Fi          86004                 86004
+ *      block after Wi-Fi           73716                 29684
+ *      ------------------------------------------------------------
+ *      the radio costs             12288              >> 44032 <<
+ *
+ *  Forty-four kilobytes. The static transmit path alone is eight buffers plus
+ *  sixteen cache buffers where the core used none and four, and all of it is
+ *  taken at esp_wifi_init() out of the one contiguous region the frame map and
+ *  the dashboard both need.
+ *
+ *  For scale: the whole distance from "no measured run served 10%" (28660) to
+ *  "every measured run served everything" (36852) is EIGHT kilobytes. This
+ *  spends forty-four to buy four extra static receive buffers. On that boot the
+ *  frame map could not be loaded at all - 32772 bytes free against a
+ *  DBC_HEAP_RESERVE of 40000 - and the block at ready was 9716.
+ *
+ *  So the diagnosis in UPSTREAM_BUGS.md #28 stands and the cure does not:
+ *  reducing dynamic_rx_buf_num needs CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM,
+ *  that lives in the precompiled framework's sdkconfig, and changing it means
+ *  building the framework from source. Until that is worth doing, the way to a
+ *  dashboard that reliably answers is to keep the block above 36852 by
+ *  budgeting the frame map correctly - see DBC_HEAP_RESERVE.
+ *
+ *  Left in, defaulting to 0, because the measurement is worth keeping and a
+ *  board with a small map and no second bus may yet be able to afford it. */
+#ifndef WIFI_STATIC_BUFFERS
+#define WIFI_STATIC_BUFFERS  0
+#endif
+
+#ifndef WEB_PAGE_GZIP
+#define WEB_PAGE_GZIP 1
+#endif
+
+#ifndef WEB_SEND_SLICE_TIMEOUT_MS
+#define WEB_SEND_SLICE_TIMEOUT_MS 500
+#endif
+
+#ifndef WEB_PAGE_TRACE
+#define WEB_PAGE_TRACE 0
+#endif
+
+/* v2.1.51: a second way through. The page is sent if the largest block is
+ * >= WEB_PAGE_MIN_BLOCK (unchanged, 12 KB) OR, failing that, if the largest
+ * block is >= WEB_PAGE_FRAG_BLOCK (4 KB) and the total free is >= 24 KB.
+ *
+ * Why: the heap does not always heal. After file switches and a low-memory
+ * pause at full bus load the board sat at 29 KB free with a 9.7 KB largest
+ * block, flat, with no browser connected - and refused the page to everyone
+ * until reboot. The page goes out in 2 KB slices and the network buffers are
+ * ~1.6 KB each, so with that much free in total it does not need one big block
+ * (bench: 30 KB free -> six pages in a row, 0.6-0.9 s each).
+ *
+ * Why not just the second rule: with a browser already polling at full bus
+ * load the board idles at ~23 KB free with a 14 KB block - the old rule serves
+ * that, the total rule alone refused it. And why the total floor: a page sent
+ * at ~21 KB free (8 KB held by a test hook) took the network stack down until
+ * reset. */
+#ifndef WEB_PAGE_MIN_BLOCK
+#define WEB_PAGE_MIN_BLOCK  12288UL
+#endif
+#ifndef WEB_PAGE_FRAG_BLOCK
+#define WEB_PAGE_FRAG_BLOCK 4096UL
+#endif
+#ifndef WEB_PAGE_MIN_FREE
+#define WEB_PAGE_MIN_FREE   24576UL
+#endif
+
+#ifndef WEB_ABORT_ON_ABANDON
+#define WEB_ABORT_ON_ABANDON 1
+#endif
+
+#ifndef WEB_PAGE_SLICE_PAUSE_MS
+#define WEB_PAGE_SLICE_PAUSE_MS 0
+#endif
+
+/* Sample the heap between page slices? 0 = once per page, 1 = once per slice.
+ *
+ * THIS IS INSTRUMENTATION THAT BECAME THE BUG. handleRoot() called memSample()
+ * after every 2 KB slice - 83 times for the 169 KB page - to catch the heap
+ * trough in the middle of the biggest thing this firmware puts on a socket.
+ *
+ * memSample() calls heap_caps_get_largest_free_block(), which per the IDF docs
+ * "calls multi_heap_info() on all heaps": it WALKS EVERY BLOCK in the heap,
+ * under the heap's portMUX spinlock, which disables interrupts on that core
+ * for the duration. Doing that 83 times in the ~700 ms a page takes holds the
+ * CAN interrupt off long enough for both of the MCP2515's receive buffers to
+ * fill - 5.7 ms at 350 frames/s - and the frames in them are gone.
+ *
+ * The evidence, from the 14-run CAN1 sweep. Every loss event lines up with a
+ * page load, and the worse the heap looks the better, the more is lost:
+ *
+ *     run  largest block  page send    frames lost
+ *      1        36852     1063-2747ms       0
+ *     14        34804      721-1697ms      12
+ *     13        47092       680- 845ms     54
+ *
+ * which is backwards until you see the mechanism: MORE free memory means MORE
+ * free blocks to walk, so a longer interrupts-off window each time. Run 13,
+ * the healthiest heap in the matrix, lost the most frames in it.
+ *
+ * The second-by-second counters say the same thing. In the second a page is
+ * served, CAN1 reports `rx=310/s irq=262/s` against a steady 350/350 - 88
+ * interrupts that never arrived. Not a wedged INT line (that reads irq=0 and
+ * rx=100, the 20 ms poll rate); interrupts simply held off too long.
+ *
+ * 0 is the default because a recording that loses frames is worth less than
+ * any diagnostic. The heap is still sampled once before the page and once
+ * after, which brackets the trough without standing in the interrupt's way.
+ * Set to 1 only to reproduce the fault. */
+#ifndef WEB_HEAP_SAMPLE_PER_CHUNK
+#define WEB_HEAP_SAMPLE_PER_CHUNK 0
+#endif
+
+/* Lines read from a DBC before the loader decides the file is not one.
+ * 20000 was under a real vendor file: ~1100 BO_ plus ~8400 SG_ plus VAL_,
+ * CM_ and BA_ lines runs well past it, and the tail was silently dropped
+ * in BOTH passes - so the map was short and the count that sized it was
+ * short by the same amount, which hid the truncation. */
+#define DBC_MAX_LINES       200000UL
 /* Nodes named in BU_. Kept because a DBC says who TRANSMITS each message, and
  * that is the only thing in the file that separates "a reading to watch" from
  * "a command to send". Names are stored once and referenced by index, so this
@@ -289,7 +691,11 @@
  * ~17 bytes per frame and makes the CSV independently re-decodable later, which
  * is worth it when a factor or a start bit in the DBC is still in doubt. Rows
  * for frames that could not be decoded always carry the raw bytes regardless. */
-#define CSV_INCLUDE_RAW     0
+#ifndef CSV_INCLUDE_RAW
+#define CSV_INCLUDE_RAW     0       /* 1 = every decoded frame also keeps its
+                                     * full payload, at the cost of a column
+                                     * on every row */
+#endif
 
 /* ---------------------------------------------------------------------------
  *  6. SD CARD / STORAGE
@@ -302,7 +708,15 @@
  * recorderBeginSD() falls back to 10, 4 and 1 MHz if the card will not mount at
  * this speed, because breadboard jumpers and cheap adapters frequently will not
  * carry 20 MHz and the failure is indistinguishable from "no card". */
-#define SD_SPI_HZ           20000000UL
+/* 10 MHz from v2.1.10. At 20 MHz the trailer board had recovered write
+ * failures during recordings (one in 157.csv, 2026-12-18; the 129.csv stall
+ * before it). Its MISO is on GPIO 27, through the GPIO matrix rather than
+ * the HSPI IOMUX pin, which costs input timing margin, and this card is
+ * already known to need several tries to start after a USB flash - both say
+ * the link has little margin. 10 MHz still moves ~1 MB/s, about 15x what
+ * the bus needs; the price is CPU on core 1, which the System health tile
+ * shows. */
+#define SD_SPI_HZ           10000000UL
 
 /* CSV rows accumulate in RAM and are handed to the card one full block at a
  * time. 32 KB / ~45 bytes per row = ~700 rows of data per write.
@@ -310,8 +724,26 @@
  * Raised from 8 KB for the second bus. SD cards are far more efficient with
  * large writes - the erase-block and wear-levelling work is per write, not per
  * byte - and two busy buses can ask for several hundred kilobytes a second,
- * which is the regime where that stops being a nicety. */
-#define SD_BLOCK_BYTES      32768
+ * which is the regime where that stops being a nicety.
+ *
+ * Back down to 16 KB in v2.1.1. This buffer is static DRAM taken straight out
+ * of the heap the radio lives on, and at 32 KB the web UI started every
+ * recording already in the marginal band (largest block ~35 KB at boot, ~10 KB
+ * after 10 minutes of recording, then allocFail and the board fell off Wi-Fi
+ * at minute 13 - OTA unreachable with it). The card is synced every second
+ * anyway (SD_SYNC_INTERVAL_MS), so at one bus's ~55 KB/s a 32 KB block was
+ * rarely full before it was flushed; 16 KB costs about one extra write a
+ * second. Raise it only after measuring heap with both buses live.
+ *
+ * 8 KB from v2.1.19. 166.csv (2026-12-18) ran with ~34 KB free and a 6-second
+ * Wi-Fi outage at 01:41 took 27 KB of it for the radio and TCP backlog: the
+ * largest block fell to 2.3 KB and five inbound connections were refused.
+ * Halving this buffer gives that 8 KB back permanently. One bus fills 8 KB
+ * about nine times a second, ~11 ms per write at 10 MHz - the profile line's
+ * "flush/s" shows it. CAN2 live at full rate would want this revisited. */
+#ifndef SD_BLOCK_BYTES
+#define SD_BLOCK_BYTES      8192
+#endif
 
 /* ---- surviving a sudden power cut --------------------------------------
  *
@@ -332,7 +764,44 @@
  *  the 5000 ms it is tempting to pick. Below ~250 ms it starts to cost real
  *  bandwidth and card wear for very little extra safety - use the power-fail
  *  input below instead if you need a hard guarantee. */
+/* How long after a recording starts before the health counters are taken
+ * seriously.
+ *
+ * The bus is already running when the file opens. The controllers have been
+ * receiving since `CAN1 bus open`, the queue has been filling, and the first
+ * SD writes are the slowest ones the card will ever do - so the first few
+ * hundred milliseconds routinely produce a handful of dropped frames and a
+ * drain time that no later pass comes near. Those are startup, not a fault,
+ * and leaving them in the high-water marks means `lost 7` and `drain 914 us`
+ * follow the recording forever and train you to ignore both.
+ *
+ * Nothing is hidden: at the end of this window the startup figures are logged
+ * live, and written again into the closing summary in the .log, so they are
+ * attributed rather than discarded. The live counters then restart from zero so
+ * that anything they report afterwards happened during steady running.
+ * Set to 0 to count from the first frame, as it did before. */
+#define REC_SETTLE_MS       500
+
 #define SD_SYNC_INTERVAL_MS 1000
+
+/* A CSV file is closed and the recording continues in the next number once it
+ * holds this many bytes. The card is FAT32, which cannot hold a file of 4 GiB
+ * or more (4,294,967,295 bytes is the hard ceiling), and the logger's file
+ * system has no exFAT. 188.csv reached 3.4 GB in 13.7 h at 350 frames/s, so a
+ * long run meets the ceiling in about 16 h. The switch happens inside the
+ * running recording - no stop/start, nothing dropped, the .log carries on -
+ * with ~290 MB (over an hour) of margin for retries if the new file cannot be
+ * created at the first attempt. Overridable for a bench test. */
+#ifndef SD_ROLLOVER_BYTES
+#define SD_ROLLOVER_BYTES   4000000000ULL
+#endif
+
+/* Bench test only: make one CSV write fail once the file reaches this many KB,
+ * to prove the recovery in recorder.cpp on a real card. 0 = off. Never ship
+ * a build with it on. */
+#ifndef SD_FAULT_TEST_AT_KB
+#define SD_FAULT_TEST_AT_KB 0
+#endif
 
 /* Optional POWER-FAIL INPUT - the only way to lose nothing at all.
  *
@@ -355,51 +824,76 @@
  * -------------------------------------------------------------------------*/
 /* Raw frames buffered between the CAN reader task and the decode/write task.
  *
- * 256 * 24 B = 6 KB. The queue absorbs SD card stalls: a healthy write is
- * under 5 ms, the outliers reach ~320 ms, and 256 entries cover a stall that
- * long at up to ~800 frames/s across both buses.
+ * 512 * 24 B = 12 KB. Sized against the SD card, not against the bus: a single
+ * write on a healthy card is under 5 ms, but the outliers are ~320 ms, and the
+ * queue exists entirely to absorb those.
  *
- * It was 2048 (48 KB), then 512, sized for saturated buses. On a real
- * 350 frames/s bus the peak was 20 entries - and every entry comes out of the
- * heap the web server needs. Measured on one board with one small map, the
- * largest free block at ready was 34804 B at 512 (the page stopped loading)
- * and 40948 B at 256 (every request served). If you log busy buses and `qPeak`
- * climbs towards this, raise it and accept a tighter dashboard. */
+ * This was 2048 (48 KB), sized for two buses at 500 kbit/s and 80 % load -
+ * ~6250 frames/s, where 2048 entries is ~330 ms of cover. That is the right
+ * arithmetic for a bus nobody has measured yet, and the wrong one to keep once
+ * somebody has: on this hardware the reported queue peak is 13-14 entries out
+ * of 2048 at a steady 350 frames/s. The other 48 KB was not idle - it was a
+ * contiguous block that Wi-Fi needed and could not have, and the radio failed
+ * to start because of it.
+ *
+ * 512 keeps ~340 ms of cover at 1500 frames/s, which is well past anything
+ * either bus here produces, and still 35x the observed peak.
+ *
+ * Check `peak` on the dashboard against this number when CAN2 goes live. It is
+ * the number to raise first if `lost` is ever non-zero while `maxWr` shows a
+ * long write - but raise it knowing what it costs the radio. Each entry is 24
+ * bytes. */
+/* -D-overridable: experiments/matrix_alloc.py varies this to hand heap
+ * back without touching the frame map. */
+/* 256 in v2.1.1 (was 512): hands 6 KB back to the radio. The deepest the
+ * queue has been on the trailer bus is 55, during a 144 ms SD write - 256 is
+ * still 4.6x that, and ~730 ms of cover at 350 frames/s. */
 #ifndef FRAME_QUEUE_LEN
-#define FRAME_QUEUE_LEN     256
+#define FRAME_QUEUE_LEN     512
 #endif
 
-/* Log lines buffered between any task and the single SD-owning writer task.
- * Each is 168 bytes of heap; 16 is 2.7 KB, where 48 was 8 KB. The writer
- * drains it on every pass, so it only has to hold a burst - and a line that
- * does not fit is counted (logDrop on the status line), never blocked on. */
-#ifndef LOG_QUEUE_LEN
-#define LOG_QUEUE_LEN       16
-#endif
+/* Log lines buffered between any task and the single SD-owning writer task. */
+#define LOG_QUEUE_LEN       48
 #define LOG_LINE_CHARS      160
 
-/* Lines of "live" log kept in RAM for the web terminal. */
-#define WEB_LOG_LINES       80
-/* Lines per /api/log reply, and the buffer that holds one: 16 lines of at most
- * LOG_LINE_CHARS + 16, with room for escaping. */
-#define WEB_LOG_PER_REPLY   16
-#define WEB_LOG_REPLY_RESERVE 4096
+/* Lines of "live" log kept in RAM for the web terminal. Each line is 176
+ * bytes of static DRAM; 40 (was 80) hands 7 KB back to the radio and still
+ * holds ~13 s of the 3-lines-a-second status output. */
+/* Lines of "live" log kept in RAM for the web terminal. 80 -> 24: 2.8 KB
+ * back on the heap where 2.3 KB decides whether the dashboard can still
+ * accept a connection, and still ~8 s of status lines. */
+#define WEB_LOG_LINES       24
+/* Lines per /api/log reply. The reply is built in one buffer, and a full ring
+ * (since=0, i.e. every fresh page load) needed 7.8 KB at once - the largest
+ * single allocation the web server made (memtrace, v2.1.40). The dashboard
+ * already continues from the seq it is given, so it now catches up 12 lines
+ * a poll (~2.3 KB) instead. */
+#define WEB_LOG_MAX_REPLY   12
+/* The buffer one /api/log reply is built in, taken once and kept: at most
+ * WEB_LOG_MAX_REPLY lines of LOG_LINE_CHARS, with room for escaping. */
+#define WEB_LOG_RESERVE     2048
 
 #define TASK_PRIO_CAN       20      /* CAN reader   - must never be starved  */
 #define TASK_PRIO_WRITER    10      /* decode + SD                            */
 #define TASK_CORE_CAN       1       /* app core; core 0 is left to Wi-Fi      */
 #define TASK_CORE_WRITER    1
 
-/* Heap, both of them. The .log file reports how much of each was never
- * touched (`stack free`), which is the figure to size these against. */
-#ifndef TASK_STACK_CAN
 #define TASK_STACK_CAN      4096
-#endif
-/* 6144, not 8192: the stack is heap too, and the .log file's `stack free`
- * line shows what the writer really uses. Check it after adding to the
- * writer's work. */
-#ifndef TASK_STACK_WRITER
+/* 8192 -> 6144 (v2.1.40): memtrace measured 5684 B never used, under a web
+ * soak with the recording running; 3.6 KB of margin is left. */
 #define TASK_STACK_WRITER   6144
+/* Arduino's loopTask (web server + OTA) is 8192 by default; 4780 B of it was
+ * never used. 6144 leaves 2.7 KB. */
+#define LOOP_TASK_STACK     6144
+
+/* Most Wi-Fi receive buffers allowed out at once. Arduino asks for 32, which
+ * lets a burst of incoming packets take ~50 KB of heap; memtrace caught
+ * Wi-Fi holding 18.5 KB at a low. 16 caps it at ~26 KB. Packets beyond that
+ * are dropped by the radio and TCP sends them again. Applied by wrapping
+ * esp_wifi_init (-Wl,--wrap=esp_wifi_init, platformio.ini); without that
+ * flag - the Arduino IDE build - Arduino's 32 stays. */
+#ifndef WIFI_DYN_RX_BUFS
+#define WIFI_DYN_RX_BUFS    16
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -584,23 +1078,14 @@
  * phone in someone's pocket is not still armed an hour later. */
 #define TX_ARM_TIMEOUT_MS   300000UL
 
-/* Fastest a cyclic setpoint may repeat. Repeats are built and queued from
- * loop(), which runs hundreds of times a second, so the limit here is about
- * what is sensible to put on a bus rather than about what the firmware can
- * keep up with. */
+/* Fastest a cyclic setpoint may repeat. The CAN task wakes every 20 ms, so
+ * anything below that would simply be rounded up to it. */
 #define TX_CYCLIC_MIN_MS    50
 
 /* Attempts before a send is reported as having lost arbitration. Losing it once
  * on a busy bus is normal; losing it three times running means the identifier
- * is too low a priority to get on the wire.
- *
- * These are attempts back to back, inside one pass of the CAN task. A burst
- * from a sensor lasts longer than that, so on a bus whose traffic is bursty
- * they are all spent inside the same burst - which is why the second knob
- * exists and why raising this one does less than it looks. */
-#ifndef TX_ATTEMPTS
+ * is too low a priority to get on the wire. */
 #define TX_ATTEMPTS         3
-#endif
 
 /* How many further passes of the CAN task may retry a send that lost
  * arbitration every time. The request goes back on the queue and is tried
@@ -628,62 +1113,207 @@
 #define TX_RETRY_PASSES     3
 #endif
 
-/* ---------------------------------------------------------------------------
- *  14. WEB SERVER AND MEMORY
- *
- *  The web server serves one client at a time from the same heap the frame
- *  maps live in, so how it sends and how much room it is left are one topic.
- * -------------------------------------------------------------------------*/
-/* The dashboard page goes out in slices this big. A whole part (up to 73 KB)
- * in one socket write overran lwIP's send buffer in station mode and the page
- * died half-sent; 2 KB sits well inside it. */
-#define WEB_PAGE_SLICE          2048
-
-/* Serve the page pre-compressed: src/webpage_gz.h, about 52 KB instead of
- * 170 KB, made by tools/gen_page_gz.py and checked by test/run_tests.sh. The
- * board does no work for it beyond one header. 0 serves the plain parts. */
-#ifndef WEB_PAGE_GZIP
-#define WEB_PAGE_GZIP           1
+/* Wi-Fi reachability check (netcfg.cpp): probe the gateway this often; this
+ * many unanswered in a row force a reconnect. An association can survive the
+ * access point having forgotten it, and the dashboard then answers nothing
+ * while the status line still says "connected". */
+#ifndef WIFI_PROBE_EVERY_MS
+#define WIFI_PROBE_EVERY_MS     30000UL
+#endif
+#ifndef WIFI_PROBE_MISSES
+#define WIFI_PROBE_MISSES       3
 #endif
 
-/* Give up on one response after this long. The server handles one client at a
- * time, so a stalled send holds up every other request - and a browser gives
- * up after about eight seconds. A healthy page takes under a second. */
-#define WEB_SEND_MAX_MS         4000UL
+/* ---------------------------------------------------------------------------
+ *  14. CANopen BRING-UP  (making a device talk in the first place)
+ *
+ *  Some CANopen devices say nothing until they are told to: they boot into
+ *  PRE-OPERATIONAL, produce no PDO, and some will not accept the NMT Start
+ *  until a set of vendor objects has been written over SDO first.
+ *
+ *  OFF BY DEFAULT, and that is deliberate: this is the one part of the
+ *  firmware that transmits without being armed, so a logger plugged into a bus
+ *  it was not configured for must stay a pure listener. See canopen_boot.h.
+ * -------------------------------------------------------------------------*/
+#ifndef CANOPEN_BOOT_ENABLE
+#define CANOPEN_BOOT_ENABLE     0
+#endif
 
-/* ...and let a single socket write block for at most this long. Without it one
- * write retries a full buffer ten times with a one-second wait each, and the
- * deadline above is never consulted. 0 leaves the core's behaviour alone. */
-#define WEB_SEND_SLICE_TIMEOUT_MS 500
+/* Which controller the devices are on. 0 = CAN1. */
+#ifndef CANOPEN_BOOT_BUS
+#define CANOPEN_BOOT_BUS        0
+#endif
 
-/* Largest-free-block thresholds for the one-shot warnings in mem.cpp. */
+/* Held off this long after boot so the recording file is already open when the
+ * first frame goes out. Without it the bring-up happens in the gap between
+ * "bus open" and "file created" and is missing from the very file it belongs
+ * in. */
+#ifndef CANOPEN_BOOT_DELAY_MS
+#define CANOPEN_BOOT_DELAY_MS   500
+#endif
+
+/* CSV rows wait at most this long for a bring-up to finish before they start
+ * being written anyway. */
+#ifndef CSV_HOLD_MAX_MS
+#define CSV_HOLD_MAX_MS         10000
+#endif
+
+/* ============================================================================
+ *  15. THE MEMORY WATCH
+ *
+ *  Two failures on this board were memory, and neither showed up in the total
+ *  free heap - both were the LARGEST FREE BLOCK. See mem.h for the arithmetic.
+ *  These are the two marks the watch reports on, chosen from what actually
+ *  broke:
+ *
+ *  RE-DERIVED, because the old pair was calibrated against a gauge that was
+ *  measuring the wrong pool. "esp_wifi_init() failed with a 47 KB largest
+ *  block" was never a measurement of anything: 47092 was the fixed lump of
+ *  32-bit-only IRAM that ESP.getMaxAllocHeap() reports and malloc() can never
+ *  use, and it read 47092 whatever the firmware did (UPSTREAM_BUGS.md #17).
+ *  Setting the warning just above that constant meant it fired on EVERY boot -
+ *  all twenty runs of the second matrix logged
+ *
+ *      W largest free block is down to 49140 bytes (51520 total free)
+ *
+ *  on a board that was in perfect health. A warning that always fires is not a
+ *  warning.
+ *
+ *  What the corrected gauge (MALLOC_CAP_8BIT) actually measures on this board:
+ *
+ *      before Wi-Fi                     86004
+ *      after Wi-Fi, before the maps     73716
+ *      server up, no map                53236     <- healthy steady state
+ *
+ *  and the largest single allocation the firmware makes once it is running is
+ *  the 4 KB /api/status reply buffer (2 KB page slices, 3.3 KB for /api/dash).
+ *  So:
+ *
+ *    MEM_WARN_BLOCK   24576 - half the healthy steady state, and still six
+ *                     times the largest allocation. Room to notice a leak
+ *                     long before anything fails.
+ *
+ *    MEM_CRIT_BLOCK    8192 - twice the largest allocation. Below this the
+ *                     reply buffers genuinely start failing and the endpoints
+ *                     answer 503 while the total free heap still reads
+ *                     healthy, which is the failure this watch exists for.
+ *
+ *  Both are reported ONCE, on the way down. Set either to 0 to silence it.
+ * ==========================================================================*/
 #define MEM_WARN_BLOCK      24576UL
 #define MEM_CRIT_BLOCK       8192UL
 
-/* The buffer an inbound TCP connection needs, measured with the heap's
- * failed-allocation hook. If the largest free block stays below this the board
- * drops incoming SYNs: the page does not load slowly, it does not load. */
+/*    LOW-MEMORY GUARD - the web server steps aside so the recording cannot be
+ *    taken down with it.
+ *
+ *    The recording itself allocates nothing once it is running (static
+ *    buffers, a preallocated queue and ring); only opening a file does. What
+ *    CAN end a recording on an empty heap is a crash: the web server's
+ *    request parser uses `new`, and an uncaught std::bad_alloc aborts and
+ *    reboots the board. 188 dipped to 6.9 KB free with ~42 KB normal.
+ *
+ *    MEM_PAUSE_FREE   below this much free heap the server stops listening
+ *                     (new connections are refused at once, costing no
+ *                     buffers) and the open one is dropped.
+ *    MEM_RESUME_FREE  it listens again once free heap has stayed at or above
+ *    MEM_RESUME_HOLD_MS  this for this long.
+ *    MEM_NEW_WAIT_MS  a `new` that fails on the web task waits this long, in
+ *                     10 ms steps, for Wi-Fi to hand buffers back before it
+ *                     gives up; the failure is then caught and the request
+ *                     dropped instead of rebooting the board. */
+/*    WEB_RST_BELOW_FREE  below this much free heap every web connection is
+ *                     closed with a RST instead of politely. A polite close
+ *                     keeps the reply in lwIP until the browser ACKs it, and
+ *                     retransmits for minutes if it never does. On a weak
+ *                     link (-77..-79 dBm in recording 200, -69..-72 in 188)
+ *                     the 1 s dashboard polls stranded 1-7 KB each and took
+ *                     the heap from 45 KB to 8.6 KB in 50 s. On a healthy link
+ *                     a reply is ACKed in milliseconds and nothing changes. */
+#define WEB_RST_BELOW_FREE  32768UL
+#define MEM_PAUSE_FREE      12288UL
+/* 18 KB, was 24 KB. At a sustained ~2,300 frames/s on the bench
+ * the board idles at ~23 KB free with a browser open - the web server's own
+ * reply buffers come out of that - so a 24 KB bar was never cleared and a
+ * pause lasted as long as anybody kept the page open (seen: 4+ minutes until
+ * the browser was closed). 18 KB is still 6 KB above the pause level. */
+#define MEM_RESUME_FREE     18432UL
+#define MEM_RESUME_HOLD_MS   3000UL
+#define MEM_NEW_WAIT_MS       200UL
+
+/* Bench test only: /api/memtest?kb=N grabs N KB of heap in 1 KB pieces and
+ * holds it for ?ms= (default 10000) to drive the board into the low-memory
+ * guard on purpose. 0 = the endpoint does not exist. Never ship with it on. */
+#ifndef MEM_TEST_ENDPOINT
+#define MEM_TEST_ENDPOINT 0
+#endif
+
+/*    MEM_WEB_SERVES / MEM_WEB_DEAD - the two edges of the web UI's survival,
+ *                      measured as the largest free block at the "ready, with
+ *                      the server up" checkpoint.
+ *
+ *  THERE ARE THREE ANSWERS, NOT TWO, AND NO SINGLE LINE.
+ *
+ *  Two attempts to draw one line through this were wrong. The first
+ *  (UPSTREAM_BUGS #22) put it at ~35 KB; a seven-run sweep produced two runs on
+ *  the SAME block, 34804 to the byte, that did opposite things. The second
+ *  blamed DBC_NAME_MAX and split the threshold in two; the next eight-run sweep
+ *  broke that as well - at 31732 the name_max 64 run served 89% of its requests
+ *  and the name_max 32 run served 76%, and at 34804 it was 62% against 99%.
+ *  Both directions. See UPSTREAM_BUGS.md #27.
+ *
+ *  Pooled, 15 runs sort cleanly into three zones and messily inside the middle:
+ *
+ *      >= 36852        3 runs    100% of requests served, every time
+ *      28660..36852    6 runs    58, 62, 76, 87, 89, 99 percent - scattered
+ *      <= 28660        5 runs    5-9 percent; the dashboard is gone
+ *
+ *  The middle band is not predicted by block size, name_max, signal count or
+ *  message count. Anything landing in it gets a dashboard that mostly works and
+ *  intermittently stalls, and which of those two it looks like on the day is
+ *  not currently derivable from the frame map.
+ *
+ *  In all fifteen the RECORDING was unaffected - zero frames lost, including
+ *  every run where the page was dead. These numbers govern whether you can
+ *  watch, never whether the data is captured.
+ *
+ *  tools/predict_web.py answers the same question from the .dbc files before
+ *  anything is compiled, using a fit to these runs, and customize.py prints it
+ *  while the dashboard is being laid out. */
+/*    MEM_CONN_BYTES - what an inbound TCP connection costs, measured.
+ *
+ *  heap_caps_register_failed_alloc_callback caught the refusals on a board
+ *  whose dashboard had died, and every one of them asked for the same thing:
+ *  2308 bytes. When the heap cannot hand that over the packet is DROPPED
+ *  rather than refused, so the client retransmits its SYN at 1 s, 2 s and 4 s
+ *  and gives up at 8 s - which is why every failure in the logs reads as an
+ *  8-second timeout while the requests beside it answer in 30-44 ms, and why
+ *  the distribution is bimodal with nothing in between.
+ *
+ *  This is the real threshold. Everything else in this section is derived from
+ *  it plus the peak transient working set, which measures 29.7-33.8 KB. */
 #define MEM_CONN_BYTES      2308U
 
-/* Whether the dashboard can be expected to stay reachable, judged by the
- * largest free block once boot has finished ("ready" in the log). Measured
- * over fifteen runs on a WROOM board, two frame maps, station mode:
- *
- *    at or above SERVES   every run served every request
- *    between the two      anywhere from 58 % to 99 %, not predictable
- *    at or below DEAD     no run served even 10 %
- *
- * Recording is unaffected in all three - no run lost a frame to this. The
- * number to watch is in the boot log and on the dashboard's memory badge. */
-#define MEM_WEB_SERVES      36852UL
-#define MEM_WEB_DEAD        28660UL
+#define MEM_WEB_SERVES      36852UL   /* at or above: 3 of 3 runs served 100%  */
+#define MEM_WEB_DEAD        28660UL   /* at or below: 5 of 5 runs under 10%    */
 
-/* Put free heap and largest block on the once-a-second status line. */
+/* Add the heap figures to the once-a-second status line. Cheap, and it is the
+ * only way to see a slow leak: a single boot-time reading cannot show one. */
 #define MEM_IN_STATUS_LINE  1
 
-/* The once-a-second CPU profile line ("prof: core1 ..."): 1 = serial and web
- * log as well, 0 = the recording's .log only. */
-#define PROF_LIVE_LINE      0
+/* Passes of appLoop() per second below which the web server is declared
+ * starved and it is said out loud once. appLoop() ends in delay(2), so a board
+ * with nothing in its way runs a few hundred; the warning is set well under
+ * that so it means "not being scheduled", not "busy". Set to 0 to silence it.
+ *
+ * Why this can happen at all: the Arduino loop task is priority 1 on core 1,
+ * and TASK_PRIO_CAN (20) and TASK_PRIO_WRITER (10) are pinned to that same
+ * core. handleClient() lives in that loop and nowhere else. */
+#define WEB_LOOP_RATE_MIN   30
+
+/* The per-second breakdown of where core 1 goes, as its own live line. This is
+ * the line that turns "the dashboard feels slow" into arithmetic; leave it on
+ * while diagnosing and set it to 0 once the answer is known. */
+#define PROF_LIVE_LINE      1
 
 #define FIRMWARE_NAME    "Dual CAN Logger ESP32"
-#define FIRMWARE_VERSION "2.0.3"
+#define FIRMWARE_VERSION "2.2.0"

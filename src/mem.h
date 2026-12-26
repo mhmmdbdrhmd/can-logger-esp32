@@ -15,7 +15,7 @@
  *      from ESP.getMaxAllocHeap(), which answers for MALLOC_CAP_INTERNAL and
  *      so counts 32-bit-only IRAM that malloc() can never return. It read
  *      47092 whatever the firmware did. The failure was real; the number
- *      attached to it was the gauge, not the heap.
+ *      attached to it was the gauge, not the heap. See UPSTREAM_BUGS.md #17.
  *
  *    - handleStatus() built a 15 KB reply into a String reserved at 4 KB.
  *      Arduino's String reallocs to the exact size on every append past the
@@ -57,7 +57,9 @@ MemStat memStat();
 /* The largest block malloc() could actually return (MALLOC_CAP_8BIT).
  * NOT ESP.getMaxAllocHeap(), which counts 32-bit-only IRAM no byte
  * allocation can ever use - see the note at the top of mem.cpp. */
-uint32_t memLargestBlock();
+uint32_t memLargestBlock();   /* cached, refreshed on core 0 every 10 s */
+void     memStartSampler();
+void     memWatchFlash();     /* time every SPI flash operation (cache off) */   /* start that refresh; call once, early     */
 
 uint32_t memSample();
 
@@ -70,7 +72,7 @@ void memLog(uint8_t level, bool live, const char *where);
 /* The pre-flight check.
  *
  * Call once at the end of setup, when the map is loaded and the server is up.
- * Compares the largest free block against MEM_WEB_SERVES and says plainly
+ * Compares the largest free block against MEM_WEB_SURVIVES and says plainly
  * whether the dashboard will survive this map - while there is still time to
  * put a smaller one on the card, rather than after a forty-minute recording
  * whose web column is empty.

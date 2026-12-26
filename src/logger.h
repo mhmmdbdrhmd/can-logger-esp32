@@ -54,8 +54,9 @@ uint32_t logDroppedCount();
  * last sequence it has and receives only what is new. */
 uint32_t webLogSeq();
 
-/* Appends up to `maxLines` of the lines newer than `since` to `out` as JSON
- * string elements (comma separated, no enclosing brackets). Returns the
- * sequence of the last line appended, which is what the next poll sends. */
-uint32_t webLogToJson(uint32_t since, String &out,
-                      uint32_t maxLines = WEB_LOG_LINES);
+/* Appends the lines newer than `since` to `out` as JSON string elements
+ * (comma separated, no enclosing brackets). Returns the new sequence. */
+uint32_t webLogToJson(uint32_t since, String &out);
+/* How many lines webLogToJson(since) would hand out right now - so the caller
+ * can size ONE buffer for the reply instead of growing and copying it. */
+uint32_t webLogPending(uint32_t since);

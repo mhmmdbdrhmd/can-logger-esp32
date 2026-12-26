@@ -1,10 +1,18 @@
 #include "netcfg.h"
+#include <esp_wifi.h>
 #include "config.h"
 #include "logger.h"
 #include "mem.h"
 #include "recorder.h"
 
 #include <WiFi.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <lwip/tcpip.h>
+#include <lwip/raw.h>
+#include <lwip/icmp.h>
+#include <lwip/inet_chksum.h>
+#include <lwip/prot/ip4.h>
+#endif
 #include <SD.h>
 
 NetCfg g_net;
@@ -143,7 +151,67 @@ static void startAp(const char *why) {
  * the top of somebody's serial monitor. */
 static bool s_wifiDead = false;
 
+/* Take the radio's buffers out of the shared heap.
+ *
+ * WHY THIS IS ONE LINE AND NOT A RE-INITIALISATION
+ * ------------------------------------------------
+ * The first version of this stopped the radio, deinitialised it, and called
+ * esp_wifi_init() again with sixteen static receive buffers. It compiled, it
+ * passed the host tests, and on the bench it HUNG THE BOARD: mDNS reported
+ * "Failed starting MDNS" twice, setup() never finished, loop() never ran, and
+ * because logService() only drains the log queue from loop() the serial
+ * capture contained nothing but ESP-IDF error lines - 575 bytes for a ten
+ * minute run. Two experiment runs were lost to it before the pattern showed.
+ *
+ * The reason is that wifiLowLevelInit() creates the default netifs and
+ * registers the event handlers around its esp_wifi_init(), and tracks all of
+ * that in a private `lowLevelInitDone`. Tearing the driver down from outside
+ * leaves the core believing it is still up, holding netif pointers into a
+ * driver that no longer exists.
+ *
+ * The core already has the switch, and it is public:
+ *
+ *     if (!WiFiGenericClass::useStaticBuffers()) {   // WiFiGeneric.cpp
+ *         cfg.static_rx_buf_num  = 4;
+ *         cfg.dynamic_rx_buf_num = 32;
+ *         cfg.tx_buf_type        = 1;
+ *         cfg.static_tx_buf_num  = 0;
+ *         cfg.cache_tx_buf_num   = 4;
+ *     }
+ *
+ * Those five lines are the whole problem. Set the flag and they are skipped,
+ * so the config stays as WIFI_INIT_CONFIG_DEFAULT() built it from sdkconfig:
+ *
+ *               core's override      sdkconfig default
+ *     static rx        4                    8
+ *     dynamic rx      32                   32
+ *     tx type          1 (dynamic)          0 (STATIC)
+ *     static tx        0                    8
+ *     cache tx         4                   16
+ *
+ * So it doubles the static receive buffers and moves the entire transmit path
+ * off the shared heap. It does NOT reduce dynamic_rx_buf_num - that number
+ * lives in sdkconfig, and sdkconfig belongs to the precompiled framework. Be
+ * clear about that: this is a partial measure against the mechanism in
+ * UPSTREAM_BUGS.md #28, not a cure for it, and it is the largest one available
+ * without building the framework from source.
+ *
+ * It must be called BEFORE anything touches the radio, because the flag is
+ * only read inside wifiLowLevelInit() and that runs once. The core warns if it
+ * is set too late; netBegin() calls this first for that reason. */
+static void useStaticWifiBuffers() {
+#if WIFI_STATIC_BUFFERS
+  /* No WiFi.mode() here, and none above it. Calling one would run
+   * wifiLowLevelInit() with the core's 4/32 already baked in, and the flag
+   * would then change nothing at all. */
+  WiFi.useStaticBuffers(true);
+#endif
+}
+
 void netBegin() {
+  /* First, before WiFi.persistent() and before any mode is set: the core reads
+   * this flag once, inside its own lazy init, and ignores it afterwards. */
+  useStaticWifiBuffers();
   WiFi.persistent(false);
 
   if (g_net.apMode) { startAp(""); return; }
@@ -199,8 +267,112 @@ void netBegin() {
            g_net.staSsid.c_str(), WiFi.localIP().toString().c_str());
 }
 
+/* ---- Is the link really up? ------------------------------------------------
+ * WiFi.status() only says the radio is associated. In recording 200 it said
+ * "connected" for 30 minutes while nothing got through, and since the only
+ * recovery was "reconnect when status says disconnected", the board never
+ * came back on its own. So: one ICMP echo to the gateway every
+ * WIFI_PROBE_EVERY_MS, sent with a raw lwIP pcb inside the tcpip thread - no
+ * socket, no task, ~100 bytes. WIFI_PROBE_MISSES unanswered in a row force a
+ * reconnect. Armed only once the gateway HAS answered: a router that ignores
+ * pings must not cause a reconnect every 90 s. Recording is not affected
+ * either way - Wi-Fi lives on the other core. */
+#if defined(ARDUINO_ARCH_ESP32)
+#define PROBE_ID 0x4C44
+static struct raw_pcb   *s_pingPcb  = nullptr;
+static ip_addr_t         s_pingDst;
+static volatile uint16_t s_pingSeq  = 0;
+static volatile bool     s_pingGot  = false;
+static bool     s_probeArmed = false;   /* gateway has answered at least once */
+static bool     s_probeOut   = false;   /* a probe is waiting for its answer  */
+static uint8_t  s_probeMiss  = 0;
+static uint32_t s_probeMs    = 0;
+uint32_t g_wifiKicks = 0;               /* forced reconnects since boot       */
+#if MEM_TEST_ENDPOINT
+uint32_t g_probeTestDst = 0;            /* test only: probe this address instead */
+#endif
+
+static u8_t probeRecv(void *, struct raw_pcb *, struct pbuf *p, const ip_addr_t *) {
+  if (p->len < IP_HLEN) return 0;
+  const struct ip_hdr *iph = (const struct ip_hdr *)p->payload;
+  const uint16_t hl = (uint16_t)(IPH_HL(iph) * 4);
+  if (p->len < hl + sizeof(struct icmp_echo_hdr)) return 0;
+  const struct icmp_echo_hdr *e =
+      (const struct icmp_echo_hdr *)((const uint8_t *)p->payload + hl);
+  if (ICMPH_TYPE(e) != ICMP_ER || e->id != PROBE_ID ||
+      e->seqno != lwip_htons(s_pingSeq)) return 0;   /* not ours: lwIP carries on */
+  s_pingGot = true;
+  pbuf_free(p);
+  return 1;
+}
+
+static void probeSendFn(void *) {
+  if (!s_pingPcb) {
+    s_pingPcb = raw_new(IP_PROTO_ICMP);
+    if (!s_pingPcb) return;
+    raw_recv(s_pingPcb, probeRecv, nullptr);
+    raw_bind(s_pingPcb, IP_ADDR_ANY);
+  }
+  struct pbuf *p = pbuf_alloc(PBUF_IP, sizeof(struct icmp_echo_hdr) + 8, PBUF_RAM);
+  if (!p) return;
+  struct icmp_echo_hdr *e = (struct icmp_echo_hdr *)p->payload;
+  ICMPH_TYPE_SET(e, ICMP_ECHO);
+  ICMPH_CODE_SET(e, 0);
+  e->id     = PROBE_ID;
+  e->seqno  = lwip_htons(s_pingSeq);
+  memset((uint8_t *)e + sizeof(*e), 0, 8);
+  e->chksum = 0;
+  e->chksum = inet_chksum(e, p->len);
+  raw_sendto(s_pingPcb, p, &s_pingDst);
+  pbuf_free(p);
+}
+
+static void probeService() {
+  if (millis() - s_probeMs < (uint32_t)WIFI_PROBE_EVERY_MS) return;
+  s_probeMs = millis();
+
+  if (s_probeOut) {
+    if (s_pingGot) {
+      if (!s_probeArmed)
+        LOG_LIVE(LVL_INFO, "Wi-Fi check armed: the gateway answers pings");
+      else if (s_probeMiss)
+        LOG_LIVE(LVL_INFO, "Wi-Fi check: gateway answering again after %u miss(es)",
+                 (unsigned)s_probeMiss);
+      s_probeArmed = true;
+      s_probeMiss  = 0;
+    } else if (s_probeArmed && ++s_probeMiss >= WIFI_PROBE_MISSES) {
+      LOG_LIVE(LVL_WARN, "Wi-Fi says connected (rssi %d dBm) but the gateway has "
+               "not answered for %lu s - forcing a reconnect",
+               WiFi.RSSI(), (unsigned long)((uint32_t)s_probeMiss * WIFI_PROBE_EVERY_MS / 1000));
+      g_wifiKicks++;
+      s_probeMiss = 0;
+      s_probeOut  = false;
+      WiFi.reconnect();
+      return;
+    }
+  }
+
+  uint32_t dst = (uint32_t)WiFi.gatewayIP();
+#if MEM_TEST_ENDPOINT
+  if (g_probeTestDst) dst = g_probeTestDst;
+#endif
+  if (!dst) return;
+  ip_addr_set_ip4_u32(&s_pingDst, dst);
+  s_pingSeq  = (uint16_t)(s_pingSeq + 1);
+  s_pingGot  = false;
+  s_probeOut = (tcpip_try_callback(probeSendFn, nullptr) == ERR_OK);
+}
+
+#else
+uint32_t g_wifiKicks = 0;
+static void probeService() {}
+static bool s_probeOut = false;
+#endif
+
 void netService() {
   if (s_wifiDead) return;
+  if (!g_net.apMode && WiFi.status() == WL_CONNECTED) probeService();
+  else s_probeOut = false;
 
   static uint32_t last = 0;
   if (millis() - last < 5000) return;

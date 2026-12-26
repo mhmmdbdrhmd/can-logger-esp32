@@ -45,6 +45,8 @@ struct FakeSD {
 
   bool exists(const char *p) { return SDFiles::has(p); }
   bool remove(const char *p) { return SDFiles::all().erase(p) > 0; }
+  /* folders are implicit in the fake: a path with a slash in it just works */
+  bool mkdir(const char *) { return true; }
 
   bool rename(const char *from, const char *to) {
     auto it = SDFiles::all().find(from);
@@ -60,6 +62,12 @@ struct FakeSD {
       /* Writing: hand back a File whose sink is the stored string, so what the
        * firmware writes is what a later open() reads. */
       SDFiles::all()[p] = std::string();
+      f.sink = &SDFiles::all()[p];
+      return f;
+    }
+    if (mode && mode[0] == 'a') {
+      /* Appending, as the recorder does after remounting a card that failed a
+       * write: keep what is there and add to the end. */
       f.sink = &SDFiles::all()[p];
       return f;
     }

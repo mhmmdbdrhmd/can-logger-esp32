@@ -6,7 +6,7 @@
  * the leftover IRAM is donated to the heap as 32-BIT-ACCESS-ONLY, so a largest
  * free block reported under MALLOC_CAP_INTERNAL can be memory malloc() will
  * never hand to a String or an lwIP pbuf. Asking the wrong one cost two
- * sessions.
+ * sessions - see UPSTREAM_BUGS.md #17.
  *
  * The host values below are the ones this board REALLY reports at the point
  * the frame maps are loaded, not round numbers: a shim that answers 200000 to
@@ -21,7 +21,7 @@
 #define MALLOC_CAP_DEFAULT  (1 << 12)
 
 /* Measured on the board with no frame map loaded, MALLOC_CAP_8BIT, from
- * a boot log: free after Wi-Fi and before the maps. */
+ * exp_1.serial.log: free after Wi-Fi and before the maps. */
 inline size_t heap_caps_get_free_size(uint32_t caps) {
   return (caps & MALLOC_CAP_8BIT) ? 76696u : 117696u;  /* +41 KB of IRAM */
 }

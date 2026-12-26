@@ -15,12 +15,13 @@ public:
   void print(char c)        { if (sink) sink->push_back(c); }
   void print(const class __FlashStringHelper *s) { if (sink) sink->append((const char*)s); }
   void flush() {}
+  bool setBufferSize(size_t) { return true; }
   bool available() { return pos < src.size(); }
   int  read() { return (pos < src.size()) ? (unsigned char)src[pos++] : -1; }
   /* peek() is what bundle.cpp uses to step over the newline that separates one
    * packed file from the next header, without consuming a byte of the next
    * file when there is no separator. The real File has it; the shim did not,
-   * which is exactly how a drifted shim hides a real bug. */
+   * which is exactly the drift UPSTREAM_BUGS.md #10 is about. */
   int  peek() { return (pos < src.size()) ? (unsigned char)src[pos] : -1; }
   /* Block read, as the real File has it. The DBC loader reads through
    * this and not through read() - byte-at-a-time is a syscall per byte

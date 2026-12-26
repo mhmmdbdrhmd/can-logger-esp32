@@ -180,6 +180,11 @@ public:
    * bytes written, and the number of rows through `rowsOut` when given. */
   size_t rows(const CanFrame &f, char *buf, size_t cap, uint8_t *rowsOut = nullptr);
 
+  /* Fixes the timestamp origin instead of taking it from the first frame:
+   * t_us counts from the recording's start, so a CSV whose first rows are
+   * held back still shares its time base with the .log - which states the
+   * uptime of t_us 0. */
+  void     setEpoch(uint64_t us) { _epoch = us; _have = true; }
   bool     started() const { return _have; }
   uint64_t epoch() const   { return _epoch; }
 

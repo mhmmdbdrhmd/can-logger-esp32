@@ -93,7 +93,15 @@ static void appendEscaped(String &out, const char *s) {
   out += '"';
 }
 
-uint32_t webLogToJson(uint32_t since, String &out, uint32_t maxLines) {
+uint32_t webLogPending(uint32_t since) {
+  const uint32_t seq = s_ringSeq;
+  uint32_t from = since;
+  if (seq > WEB_LOG_LINES && from < seq - WEB_LOG_LINES) from = seq - WEB_LOG_LINES;
+  if (from > seq) from = seq;
+  return (seq - from > WEB_LOG_MAX_REPLY) ? WEB_LOG_MAX_REPLY : seq - from;
+}
+
+uint32_t webLogToJson(uint32_t since, String &out) {
   if (!s_ringLock) return 0;
   if (xSemaphoreTake(s_ringLock, pdMS_TO_TICKS(50)) != pdTRUE) return since;
 
@@ -105,9 +113,8 @@ uint32_t webLogToJson(uint32_t since, String &out, uint32_t maxLines) {
   if (seq > WEB_LOG_LINES && from < seq - WEB_LOG_LINES) from = seq - WEB_LOG_LINES;
   if (from > seq) from = seq;                 /* client saw a reboot */
 
-  /* At most maxLines, and the sequence returned is the last one sent, so the
-   * next poll picks up where this one stopped. */
-  const uint32_t to = (seq - from > maxLines) ? from + maxLines : seq;
+  uint32_t to = seq;
+  if (to - from > WEB_LOG_MAX_REPLY) to = from + WEB_LOG_MAX_REPLY;
 
   bool first = true;
   for (uint32_t i = from; i < to; i++) {
@@ -117,5 +124,5 @@ uint32_t webLogToJson(uint32_t since, String &out, uint32_t maxLines) {
   }
 
   xSemaphoreGive(s_ringLock);
-  return to;
+  return to;          /* the client asks again from here */
 }

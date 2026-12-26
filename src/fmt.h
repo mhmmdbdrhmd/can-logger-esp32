@@ -20,18 +20,34 @@
 #include <Arduino.h>
 #include <stdio.h>
 
-/* Unsigned 64-bit -> decimal. */
-inline char *fmtU64(char *p, uint64_t v) {
-  char tmp[20];
+/* Unsigned 32-bit -> decimal. 32-bit division is one hardware instruction on
+ * the ESP32; 64-bit division is a software routine (__udivdi3/__umoddi3).
+ * Every number in every row used to go through the 64-bit loop - two library
+ * calls per digit, about 20 per timestamp, on all ~3500 rows/s a busy pair
+ * of buses produces. Same digits, now from 32-bit arithmetic. */
+inline char *fmtU32(char *p, uint32_t v) {
+  char tmp[10];
   uint8_t n = 0;
-  do { tmp[n++] = char('0' + (v % 10)); v /= 10; } while (v);
+  do { const uint32_t q = v / 10u; tmp[n++] = char('0' + (v - q * 10u)); v = q; } while (v);
   while (n) *p++ = tmp[--n];
   return p;
 }
 
-/* Unsigned 32-bit -> decimal. */
-inline char *fmtU32(char *p, uint32_t v) {
-  return fmtU64(p, (uint64_t)v);
+/* Exactly 9 digits, zero-padded (the low part of a split 64-bit value). */
+inline char *fmtU32Pad9(char *p, uint32_t v) {
+  for (int8_t i = 8; i >= 0; i--) { const uint32_t q = v / 10u; p[i] = char('0' + (v - q * 10u)); v = q; }
+  return p + 9;
+}
+
+/* Unsigned 64-bit -> decimal: one 64-bit division per 9 digits instead of
+ * two per digit. Values below 2^32 (t_us for the first 71 minutes, every
+ * scaled signal) never touch 64-bit division at all. */
+inline char *fmtU64(char *p, uint64_t v) {
+  if (v <= 0xFFFFFFFFull) return fmtU32(p, (uint32_t)v);
+  const uint64_t hi = v / 1000000000ull;
+  const uint32_t lo = (uint32_t)(v - hi * 1000000000ull);
+  p = fmtU64(p, hi);
+  return fmtU32Pad9(p, lo);
 }
 
 /* Signed 64-bit -> decimal. */
@@ -58,8 +74,18 @@ inline char *fmtFixed(char *p, int64_t scaled, uint8_t decimals) {
   uint64_t d = 1;
   for (uint8_t i = 0; i < decimals; i++) d *= 10u;
 
-  p = fmtU64(p, mag / d);
+  const uint64_t ip = (mag <= 0xFFFFFFFFull && d <= 0xFFFFFFFFull)
+                    ? (uint64_t)((uint32_t)mag / (uint32_t)d) : mag / d;
+  p = fmtU64(p, ip);
   *p++ = '.';
+  /* The fraction is below d <= 10^decimals; with up to 9 decimals it fits in
+   * 32 bits, so the digits come from hardware division (v2.1.54). */
+  if (decimals <= 9) {
+    uint32_t frac = (uint32_t)(mag - ip * d);
+    char *const end = p + decimals;
+    for (char *q = end - 1; q >= p; q--) { const uint32_t t = frac / 10u; *q = char('0' + (frac - t * 10u)); frac = t; }
+    return end;
+  }
   uint64_t frac = mag % d;
   for (uint64_t scale = d / 10u; scale; scale /= 10u) {
     *p++ = char('0' + ((frac / scale) % 10u));

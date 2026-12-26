@@ -257,6 +257,14 @@ uint16_t dashParse(DashConfig &c, const char *text, size_t len);
  * bytes - because the boot rule compares a hash of it against the card. */
 size_t dashSerialize(const DashConfig &c, char *out, size_t cap);
 
+/* The same document, one window at a time, so the web server never has to
+ * hold all of it in one allocation. `skip` bytes are passed over, at most
+ * `cap`-1 are written, and the exact total length comes back through
+ * `total` - so one pass gives both the slice and its Content-Length. Pass
+ * out = nullptr to measure only. */
+size_t dashSerializeWindow(const DashConfig &c, char *out, size_t cap,
+                           size_t skip, size_t *total);
+
 /* Resolves every "Message.Signal" against the frame map, filling in the cached
  * indices. Call after the DBC is loaded and after any config change. Returns
  * how many references could not be found, which the dashboard shows rather

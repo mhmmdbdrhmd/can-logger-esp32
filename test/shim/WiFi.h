@@ -18,6 +18,7 @@ struct IPAddress { String toString() const { return String("192.168.4.1"); } };
 struct WiFiClient {
   bool connected() const { return true; }
   void stop() {}
+  int  setNoDelay(bool) { return 0; }
 
   /* Enough of the real API for the abandoned-page abort path to compile and
    * be type-checked. The firmware sets SO_LINGER to zero on a page the client

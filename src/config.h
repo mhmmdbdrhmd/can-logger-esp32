@@ -1377,4 +1377,4 @@
 #define PROF_LIVE_LINE      1
 
 #define FIRMWARE_NAME    "Dual CAN Logger ESP32"
-#define FIRMWARE_VERSION "2.2.1"
+#define FIRMWARE_VERSION "2.2.2"

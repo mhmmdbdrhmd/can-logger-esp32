@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.2.2 — say why the SD card refused a write, and retry it properly
+
+A recording logged one failed SD write and recovered it, with no reason
+anywhere in the log. The reason was being thrown away below the firmware: the
+Arduino SD driver (`sd_diskio.cpp`, core 2.0.x) returns "failed" without
+logging on the paths that matter, discards the card's data response and
+status, and its retry tests for data responses `0x0A`/`0x0C`, which no card
+sends - so the first refused block fails the whole write.
+
+- New `src/sddiag.cpp`: the FatFs disk driver for the card is re-registered
+  after every mount with a write function that keeps the card's answer. On a
+  refusal the log names the step, the sector, the data response (`0x0B` CRC
+  error = corrupted on the wire, `0x0D` = the card could not program it), the
+  card's status register and the attempt; the refused block is sent again (up
+  to three tries) from where the card stopped accepting. Read, init, status
+  and ioctl stay the driver's.
+- A `sd:` line in the `.log` every second with the counters (writes, refused,
+  crc, wrErr, busy, status, cmd, recovered, failed).
+- `SD_FAULT_CRC_EVERY=N` (test builds only) sends a wrong CRC with every Nth
+  block so the whole path can be exercised on hardware.
+
+Verified on hardware with a bad CRC injected every 3000 blocks for five
+minutes: 15 blocks refused with `0x0B`, all 15 logged and recovered in the
+driver, 0 frames lost, the recorder saw no failure, and every one of the
+413 179 rows in the CSV is well-formed with no gap.
+
 ## v2.2.1 — fix a crash once the recording starts writing rows
 
 v2.2.0 crashed about a second after the first CSV row on any board where the

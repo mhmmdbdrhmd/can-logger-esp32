@@ -28,6 +28,7 @@ static const char *const kCanPhase[9] = { "?", "waiting", "drain", "flags",
 #include <sys/time.h>
 #include <time.h>
 #include <SD.h>
+#include "sddiag.h"
 
 RecStatus     g_rec;
 QueueHandle_t g_frameQueue = nullptr;
@@ -305,6 +306,11 @@ bool recorderBeginSD() {
   for (uint8_t r = 0; r < ROUNDS && !mounted; r++) {
     for (uint8_t i = 0; i < NSPEED; i++) {
       if (SD.begin(PIN_SD_CS, s_sdSpi, SPEEDS[i])) {
+        /* SD.begin() registers the stock write path again: put back the one
+         * that keeps the card's answer when it refuses a block. */
+        if (!sddiagInstall(s_sdSpi, SPEEDS[i]))
+          LOG_LIVE(LVL_WARN, "SD write path: could not find the mounted "
+                             "drive - refusals will not be explained");
         if (i || r) {
           LOG_LIVE(LVL_WARN, "SD card mounted at %lu kHz on round %u of %u "
                              "(wanted %lu kHz on the first try) - check the "
@@ -1919,6 +1925,16 @@ static void statusTick() {
     (unsigned long)memStat().largest, (unsigned long)memStat().lowBlock,
     (unsigned long)memAllocFailures(), (unsigned long)memAllocFailLast(),
     (unsigned long)memAllocFailMax());
+
+  /* Its own line: appended to the one above it was cut off by the line limit. */
+  LOG_FILE(LVL_DEBUG,
+    "sd: writes=%lu refused=%lu crc=%lu wrErr=%lu busy=%lu status=%lu cmd=%lu "
+    "recovered=%lu failed=%lu",
+    (unsigned long)g_sdDiag.writes, (unsigned long)g_sdDiag.refusals,
+    (unsigned long)g_sdDiag.crcErrors, (unsigned long)g_sdDiag.writeErrors,
+    (unsigned long)g_sdDiag.busy, (unsigned long)g_sdDiag.statusErrors,
+    (unsigned long)g_sdDiag.cmdErrors, (unsigned long)g_sdDiag.recovered,
+    (unsigned long)g_sdDiag.failed);
   /* The health line above is longer than LOG_LINE_CHARS and loses its heap
    * figures off the end - 188's 6.9 KB low was unreadable in its own log. So
    * the heap gets a short line of its own, every second. */

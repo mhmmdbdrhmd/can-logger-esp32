@@ -684,7 +684,7 @@ static void handleStatus() {
   j += ",\"coState\":\""; j += coBootStateText(coBootStateNow()); j += '"';
   j += ",\"coNode\":";   j += (uint32_t)coBootNodeNow();
   j += ",\"coSdo\":";    j += (uint32_t)coBootSdoOkNow();
-  j += ",\"coSdoN\":";   j += (uint32_t)CO_SDO_COUNT;
+  j += ",\"coSdoN\":";   j += (uint32_t)g_coCfg.sdoCount;
 #endif
 
   j += ",\"ap\":";      j += netIsAp() ? 1 : 0;

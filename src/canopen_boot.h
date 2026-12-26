@@ -72,6 +72,38 @@ struct CoSdoObject {
 };
 
 
+/* ---- what to send, read from the card ------------------------------------
+ *
+ * Nothing is compiled in. /canopen.txt names the node, the objects to write
+ * and, optionally, a second node that only needs an NMT Start:
+ *
+ *     # Everything a device needs before it will produce PDOs.
+ *     node       = 1
+ *     start_also = 2                 # optional; omit or 0 for none
+ *     sdo        = 0x1017:00:2:1000  # index:sub:bytes:value, in order
+ *     sdo        = 0x1400:02:1:255
+ *
+ * With no file the bring-up does not run and the logger transmits nothing -
+ * which is the right default for the one part of this firmware that writes to
+ * a bus without being armed. */
+#define CO_SDO_MAX 16
+
+struct CoBootCfg {
+  uint8_t     node;        /* gets the objects and the Start                */
+  uint8_t     startAlso;   /* only needs a Start; 0 = no such node          */
+  uint8_t     sdoCount;
+  uint8_t     loaded;      /* 1 = a file was read and understood            */
+  CoSdoObject sdo[CO_SDO_MAX];
+};
+
+extern CoBootCfg g_coCfg;
+
+/* Reads `path` into g_coCfg. Returns false - and leaves the bring-up
+ * disarmed - when the file is absent, unreadable, or names no node. Errors in
+ * individual lines are counted and logged rather than failing the file: a
+ * typo in object nine should not silently cancel objects one to eight. */
+bool coBootLoad(const char *path);
+
 /* ---- states ------------------------------------------------------------- */
 enum CoBootState : uint8_t {
   CO_IDLE = 0,      /* not started                                          */

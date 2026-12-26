@@ -54,6 +54,7 @@ run_test() {                      # name, source, extra sources...
 
 run_test "DBC parser and signal decoding" "$here/test_dbc.cpp"     "$src/dbc.cpp"
 run_test "CANopen framing"                "$here/test_canopen.cpp" "$src/canopen.cpp"
+run_test "the CANopen bring-up sequence"  "$here/test_canopen_boot.cpp" "$src/canopen_boot.cpp" "$src/logger.cpp" "$src/mcp2515.cpp"
 run_test "CSV schema"                     "$here/test_decode.cpp"  "$src/decode.cpp" "$src/dbc.cpp"
 run_test "logger"                         "$here/test_logger.cpp"  "$src/logger.cpp"
 run_test "MCP2515 driver and transmit"    "$here/test_mcp2515.cpp" "$src/mcp2515.cpp"

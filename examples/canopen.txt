@@ -1,0 +1,51 @@
+# ============================================================
+#  CANopen bring-up
+#
+#  Some CANopen devices say nothing until they are told to:
+#  they boot into PRE-OPERATIONAL, produce no PDO, and some
+#  will not accept an NMT Start until a set of objects has
+#  been written over SDO first. A logger pointed at such a bus
+#  records a flawless, lossless file of nothing but heartbeats.
+#
+#  Copy this to the root of the SD card as /canopen.txt and
+#  edit it for your device. WITHOUT THIS FILE THE LOGGER
+#  TRANSMITS NOTHING - which is the right default, because
+#  this is the one thing the firmware sends without being
+#  armed from the dashboard.
+#
+#  Every frame it sends is also written into the recording, on
+#  the same clock as the device's answer, so the whole exchange
+#  is in the file.
+# ============================================================
+
+# The node that gets the objects below and the NMT Start.
+# 1..127.
+node = 1
+
+# A second node that only needs an NMT Start - no objects.
+# Omit it, or set 0, when there is no such device.
+start_also = 0
+
+# The objects to write, in the order they go out. For a device
+# that checks a sequence, the order IS the content.
+#
+#   sdo = index:sub:bytes:value
+#
+# index and sub identify the object, bytes is its width (1-4),
+# value is what to write. Any field may be hex (0x1017) or
+# decimal (4119).
+#
+# The two below are ordinary CiA 301 objects and are only an
+# example of the FORM. Replace them with what your device's own
+# documentation asks for - vendor objects are usually a
+# signature the device checks rather than settings with
+# meanings, and nothing but that documentation can tell you
+# what they are.
+
+# Producer heartbeat time, 1000 ms - so the logger can see the
+# node is alive and which state it is in.
+sdo = 0x1017:00:2:1000
+
+# TPDO1 transmission type 255: send on event, which is what
+# makes a device report changes without being polled.
+sdo = 0x1800:02:1:255

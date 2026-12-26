@@ -1419,12 +1419,14 @@ void appSetup() {
   /* Last, and deliberately after the recording has been asked to start: the
    * bring-up holds off for CANOPEN_BOOT_DELAY_MS so its first frame lands in
    * the file rather than in the gap before it existed. */
-  if (g_rec.bus[CANOPEN_BOOT_BUS].present) {
-    coBootBegin();
-  } else {
+  if (!g_rec.bus[CANOPEN_BOOT_BUS].present) {
     LOG_FILE(LVL_INFO, "CANopen bring-up skipped: CAN%u did not answer",
              (unsigned)(CANOPEN_BOOT_BUS + 1));
+  } else if (coBootLoad(CANOPEN_CFG_PATH)) {
+    coBootBegin();
   }
+  /* coBootLoad() has already said why when it returns false, and saying it
+   * twice would read as two faults. Nothing is sent in that case. */
 }
 
 void appLoop() {

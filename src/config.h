@@ -1136,8 +1136,12 @@
  *  it was not configured for must stay a pure listener. See canopen_boot.h.
  * -------------------------------------------------------------------------*/
 #ifndef CANOPEN_BOOT_ENABLE
-#define CANOPEN_BOOT_ENABLE     0
+#define CANOPEN_BOOT_ENABLE     1
 #endif
+
+/* Where the sequence is described. With no such file on the card the
+ * bring-up does not run, whatever the switch above says. */
+#define CANOPEN_CFG_PATH        "/canopen.txt"
 
 /* Which controller the devices are on. 0 = CAN1. */
 #ifndef CANOPEN_BOOT_BUS
@@ -1154,6 +1158,53 @@
 
 /* CSV rows wait at most this long for a bring-up to finish before they start
  * being written anyway. */
+/* How long to watch for heartbeats before acting. Ends early the moment the
+ * configured node is heard, so a device that is already up costs nothing. */
+#define CANOPEN_HB_WINDOW_MS    5000
+
+/* 1 = if the configured node never heartbeats but some OTHER node does,
+ * address that one instead and say so loudly. A rescue, not a feature: it
+ * gets a mis-addressed device talking, but the frame map still names the
+ * configured node, so that boot's PDOs are recorded as raw payload. The
+ * warning in the log is the thing to act on. 0 = never guess. */
+#define CANOPEN_NODE_FALLBACK   1
+
+/* CiA 301 expects configuration to happen in PRE-OPERATIONAL, and a node that
+ * is already OPERATIONAL may refuse a write to its object dictionary. That is
+ * not theoretical: reflashing over USB resets this board but not the device,
+ * whose supply never drops, so the second and every later flash finds a node
+ * still running from the previous session. One extra frame before the first
+ * object, harmless when the node is already pre-operational. */
+#define CANOPEN_PREOP_BEFORE_SDO 1
+#define CANOPEN_PREOP_SETTLE_MS  100
+
+/* One SDO transfer. CiA 301 puts no number on this. */
+#define CANOPEN_SDO_TIMEOUT_MS  300
+
+/* Retries per object before moving on. The sequence never abandons the whole
+ * bring-up over one object: a device that rejects an index still deserves its
+ * NMT Start. */
+#define CANOPEN_SDO_RETRIES     1
+
+/* A device can drop back to PRE-OPERATIONAL on its own - a power dip, a
+ * guarding timeout, an NMT Reset from another master. This long without a
+ * single PDO from it means it has stopped talking and the sequence runs
+ * again. 0 disables the watchdog. */
+#define CANOPEN_TPDO_TIMEOUT_MS 50000
+
+/* Once it HAS failed, stop waiting the full timeout between attempts. */
+#define CANOPEN_RETRY_MS        5000
+
+/* An NMT Start addressed to node 0, which every node on the bus obeys. Off:
+ * turn it on only for a bus whose nodes are all meant to be started by this
+ * logger. */
+#define CANOPEN_START_ALL       0
+
+/* Hold the bring-up until a recording is running, at most this long. */
+#ifndef CANOPEN_WAIT_REC_MS
+#define CANOPEN_WAIT_REC_MS     15000
+#endif
+
 #ifndef CSV_HOLD_MAX_MS
 #define CSV_HOLD_MAX_MS         10000
 #endif

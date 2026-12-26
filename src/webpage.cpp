@@ -33,21 +33,13 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14p
 #conn{margin-left:auto;font-size:13px;color:var(--dim)}
 /* Header controls, on every tab: the frame map, who this logger is, and the
    setup file are none of them a dashboard thing or a sending thing. */
+.hchips{display:contents}   /* a row of its own on phones only */
 .hbtn{width:auto;margin:0;padding:9px 14px;background:transparent;font-size:13px;
   font-weight:500;border:1px solid var(--line);color:var(--dim)}
 .hbtn:hover{border-color:var(--acc);color:var(--txt)}
 /* An answered role is worth seeing without reading it, because the wrong one
    quietly fills the wrong half of the frame map into the wrong screen. */
 .hbtn.set{border-color:var(--acc);color:var(--txt)}
-/* The per-bus pair, two columns of two. The grid is what carries the meaning:
-   a button sits under the bus it acts on, so neither has to repeat it in its
-   own label. Columns share a width so the pairing survives one label being
-   longer than the other. */
-.busgrp{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
-  gap:6px 8px;align-items:center}
-.bushdr{font-size:10px;letter-spacing:.14em;text-transform:uppercase;
-  color:var(--dim);text-align:center;padding-bottom:1px}
-.busgrp .hbtn{width:100%;padding:7px 10px;text-align:center}
 /* The web-UI badge. Green and red rather than a word alone, so the
    state is readable without reading - it sits in a header that is
    scanned, not studied. */
@@ -103,7 +95,6 @@ button.reboot:hover{border-color:var(--bad);color:var(--bad)}
 .dgrid{display:grid;gap:10px;grid-auto-rows:1fr;
   grid-template-columns:repeat(var(--cols,4),minmax(0,1fr))}
 @media(max-width:820px){.dgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:420px){.dgrid{grid-template-columns:1fr}}
 
 .cell{background:var(--panel);border:1px solid var(--line);border-radius:14px;
   padding:10px 8px 10px;display:flex;flex-direction:column;align-items:center;
@@ -407,6 +398,26 @@ input[type=checkbox]{width:auto;accent-color:var(--acc)}
   border-radius:11px;padding:12px 14px;font-size:13px;line-height:1.6;
   color:#f5d9a8;margin-bottom:14px}
 .warnbox b{color:var(--warn)}
+/* Sensor tab */
+.skinfo{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.skinfo div{background:var(--sunk);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.skinfo span{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+.skinfo b{font-variant-numeric:tabular-nums;font-weight:600}
+.skmsg{border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.skmsg.off{opacity:.55}
+.skhead{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px}
+.skhead b{font-size:15px}
+.skhead .sub{margin:0}
+.skhead select{width:auto;padding:6px 8px}
+.skchips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.skchip{display:inline-flex;align-items:center;gap:6px;background:var(--sunk);
+  border:1px solid var(--line);border-radius:999px;padding:4px 6px 4px 11px;font-size:13px}
+.skchip i{font-style:normal;color:var(--dim);font-size:11px}
+.skchip button{width:22px;height:22px;padding:0;margin:0;border-radius:50%;
+  background:transparent;color:var(--dim);font-size:13px;line-height:1}
+.skchip button:hover{color:var(--bad);border-color:var(--bad)}
+.skbytes{font-variant-numeric:tabular-nums}
+.skbytes.full{color:var(--warn)}
 
 /* ---- toasts ---- */
 #toasts{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:80;
@@ -456,6 +467,83 @@ tr.un td{color:var(--dim)}
   color:#a8b6c8;white-space:pre-wrap;word-break:break-word}
 #term div.W{color:var(--warn)} #term div.E{color:var(--bad)}
 #term div.I{color:#cfe0f5}
+/* ---- PHONE (<= 560px) -------------------------------------------------
+   Last in the sheet on purpose: these override rules of equal specificity
+   that come earlier, and an earlier block silently loses to them.
+   Goal: the values, not the chrome. Three columns of compact cells sized to
+   their content instead of rows stretched to the tallest cell, the health
+   tiles as one short strip, the header as small chips. */
+@media(max-width:560px){
+  body{padding:8px;padding-bottom:24px}
+  header{gap:6px;margin-bottom:8px}
+  h1{font-size:15px;order:0}
+  #conn{font-size:10.5px;order:1}
+  .tabs{flex:1 1 100%;order:2}
+  .tabs button{flex:1;padding:6px 2px;font-size:12.5px}
+  /* the setup buttons: one row that scrolls sideways, not three rows */
+  .hchips{display:flex;gap:5px;flex:1 1 100%;order:3;overflow-x:auto;
+    scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .hchips::-webkit-scrollbar{display:none}
+  .hbtn{padding:4px 8px;font-size:11px;border-radius:8px;white-space:nowrap;flex:none}
+  /* health: one strip of five - the dot carries the state, the word names it */
+  .grid5{grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+  .grid5 .card{padding:5px 5px 6px;border-radius:8px}
+  .grid5 .card h2{font-size:7.5px;letter-spacing:.04em;margin:0 0 3px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .grid5 .state{gap:4px}
+  .grid5 .state > div{min-width:0}
+  .grid5 .big{font-size:10.5px;line-height:1.15;white-space:nowrap;overflow:hidden;
+    text-overflow:ellipsis}
+  .grid5 .sub,.grid5 .meter{display:none}
+  .grid5 .dot{width:7px;height:7px}
+  .grid5 .dot.ok,.grid5 .dot.warn,.grid5 .dot.bad{box-shadow:none}
+  .dgrid{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;grid-auto-rows:auto}
+  .dgrid .cell{min-height:0;padding:6px 4px 7px;border-radius:10px}
+  .dgrid .cell .cname{font-size:8px;letter-spacing:.02em;line-height:1.2;
+    white-space:normal;padding:0 2px;min-height:2.4em;display:-webkit-box;
+    -webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .dgrid .cell .cbus{position:static;font-size:8px;letter-spacing:.3px;margin:0 0 1px;
+    text-align:center}
+  .dgrid .cell .gfx{padding:1px 0;flex:none}
+  .dgrid .cell svg{max-height:46px}
+  .dgrid .cell.plain::after{display:none}
+  .dgrid .cell .cval{font-size:14px}
+  .dgrid .cell .cval.big{font-size:16px}
+  .dgrid .cell .cunit{font-size:9.5px;margin-top:1px}
+  .dgrid .cell .pill{padding:3px 5px;font-size:10.5px;border-radius:8px}
+  #viewbar{margin-top:8px !important;margin-bottom:6px;flex-wrap:nowrap;gap:8px}
+  #customize{padding:5px 10px;font-size:11.5px;border-radius:8px;flex:none}
+  #dashnote{font-size:10.5px;margin:0;min-width:0;white-space:nowrap;overflow:hidden;
+    text-overflow:ellipsis}
+  .grid5 .big{font-size:10px;letter-spacing:-.01em}
+  table{display:block;overflow-x:auto}
+  /* v2.1.54: the page can never be wider than the phone. An iPhone showed it
+     shifted sideways with the first column cut off; nothing in the preview
+     overflows, so this makes it impossible rather than guessing which live
+     value did it. Each cell and header part is clipped to its own box. */
+  html,body{overflow-x:hidden;max-width:100%}
+  header > *, .tabs button, .dgrid .cell{min-width:0}
+  .dgrid .cell{overflow:hidden}
+  #toasts{max-width:calc(100vw - 16px)}
+  /* the health strip: tap a tile for the line its .sub would show */
+  .grid5 .card{cursor:pointer}
+  .grid5 .card.sel{border-color:var(--acc)}
+  #sharelogs{padding:5px 10px;font-size:11.5px;border-radius:8px;flex:none}
+}
+#hdet{margin-top:6px;padding:8px 10px;font-size:12px}
+#hdet h2{margin:0 0 4px;font-size:10px}
+#hdet .sub{margin:0;font-size:12px;color:var(--txt);white-space:normal}
+#sharelogs{width:auto;margin:0}
+#shprog{margin-top:10px;padding:10px 12px}
+#shprog .shrow{display:flex;align-items:center;gap:10px;font-size:13px}
+#shprog .shrow .sub{flex:1;margin:0;text-align:right}
+#shp_cancel{width:auto;margin:0;padding:4px 10px;font-size:12px;background:transparent;color:var(--dim)}
+#shprog .shbar{height:10px;margin:8px 0 6px;border-radius:6px;background:var(--line);overflow:hidden}
+#shp_bar{display:block;height:100%;width:0;background:var(--acc);border-radius:6px;transition:width .4s}
+#shprog.zip #shp_bar{width:100%!important;animation:shpulse 1s ease-in-out infinite alternate}
+@keyframes shpulse{from{opacity:.45}to{opacity:1}}
+#shp_s{margin:0;font-size:11.5px}
+@media(max-width:340px){.dgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style></head><body>
 )HTML";
 
@@ -485,21 +573,15 @@ static const char PAGE_2[] PROGMEM = R"HTML(
     <button data-tab="send">Send</button>
     <button data-tab="log">Log</button>
   </div>
-  <!-- One COLUMN per bus, and the two things that are per bus stacked in it:
-       which frame map that bus decodes through, and which node of that map
-       this logger is. Both replace something belonging to one bus only, so the
-       target has to be readable at the moment of the click rather than
-       inferred from a tab the reader may not have opened - and a column with
-       the bus named above it says that in less width than four buttons each
-       spelling it out. The setup file covers both buses and stays outside. -->
-  <div class="busgrp">
-    <span class="bushdr">CAN 1</span>
-    <span class="bushdr">CAN 2</span>
-    <button class="hbtn dbcbtn" data-bus="1">Frame map</button>
-    <button class="hbtn dbcbtn" data-bus="2">Frame map</button>
-    <button class="hbtn rolebtn" data-bus="1">Role: none</button>
-    <button class="hbtn rolebtn" data-bus="2">Role: none</button>
-  </div>
+  <!-- One button per bus, rather than one that follows whichever controller
+       some other tab happens to be showing. Uploading replaces THAT bus's
+       frame map and drops every dashboard cell the new map cannot account
+       for, so the target has to be readable at the moment of the click - not
+       inferred from the state of a tab the reader may not have opened. -->
+  <div class="hchips">
+  <button class="hbtn dbcbtn" data-bus="1">Frame map: CAN 1</button>
+  <button class="hbtn dbcbtn" data-bus="2">Frame map: CAN 2</button>
+  <button id="rolebtn"  class="hbtn">Role: none</button>
   <button id="setupbtn" class="hbtn">Setup file</button>
   <!-- Whether this frame map leaves the logger able to SERVE this page while
        it records. It belongs in the header, next to the button that loads the
@@ -508,10 +590,7 @@ static const char PAGE_2[] PROGMEM = R"HTML(
        that launched the tool, where the person laying out a dashboard in a
        browser never saw it. -->
   <button id="webbtn" class="hbtn">Web UI: &mdash;</button>
-  <!-- Only the desk tool shows this: it switches the page between the layout
-       being designed and what the logger would load from the exported bundle -
-       shortened names, a map cut to fit, cells that no longer resolve. -->
-  <button id="prevbtn" class="hbtn" hidden>Preview</button>
+  </div>
   <span id="conn">connecting...</span>
 </header>
 
@@ -545,21 +624,40 @@ static const char PAGE_2[] PROGMEM = R"HTML(
       <div class="state"><span class="dot" id="d_lost"></span>
         <div><div class="big" id="t_lost">--</div><div class="sub" id="s_lost"></div></div></div>
     </div>
-    <!-- The number the dual-bus design turns on: worst microseconds spent
-         draining BOTH controllers in one pass, against the ~200 us a third
-         frame takes to arrive at 500 kbit/s. -->
-    <div class="card"><h2>Capture Path</h2>
+    <!-- Is the logger keeping up - with whatever is connected? Built from
+         shares of fixed resources (the frame queue, core 1, the card), so it
+         reads the same with one sensor or ten and at any frame rate. -->
+    <div class="card"><h2>System Health</h2>
       <div class="state"><span class="dot" id="d_drain"></span>
         <div><div class="big" id="t_drain">--</div><div class="sub" id="s_drain"></div></div></div>
       <div class="meter"><span id="drainbar"></span></div>
     </div>
+    <!-- Only on a build that brings a CANopen sensor up. Hidden otherwise: a
+         card reading "idle" on a plain CAN bus would be a question with no
+         answer. This is the card that tells you WHY a sensor is silent, which
+         otherwise lives only in the .log on the card. -->
+    <div class="card" id="cocard" hidden><h2>Sensor Bring-up</h2>
+      <div class="state"><span class="dot" id="d_co"></span>
+        <div><div class="big" id="t_co">--</div><div class="sub" id="s_co"></div></div></div>
+    </div>
   </div>
+
+  <!-- phones hide each tile's detail line; tapping a tile shows it here -->
+  <div class="card" id="hdet" hidden><h2 id="hdet_t"></h2><div class="sub" id="hdet_s"></div></div>
 
   <!-- then whatever this operator decided matters -->
   <div class="bar" id="viewbar" style="margin-top:16px">
     <button id="customize">Customize dashboard</button>
+    <button id="sharelogs" title="The current or latest recording's .log and .meta, zipped">Share logs</button>
     <div class="spacer"></div>
     <span class="sub" id="dashnote">&nbsp;</span>
+  </div>
+  <!-- Share logs progress: a long log takes minutes, the recording keeps priority -->
+  <div class="card" id="shprog" hidden>
+    <div class="shrow"><b id="shp_t">Reading logs</b><span class="sub" id="shp_eta"></span>
+      <button id="shp_cancel">Cancel</button></div>
+    <div class="shbar"><i id="shp_bar"></i></div>
+    <div class="sub" id="shp_s">&nbsp;</div>
   </div>
 
   <div class="bar" id="editbar" hidden style="margin-top:16px">
@@ -833,15 +931,12 @@ static const char PAGE_2[] PROGMEM = R"HTML(
      what both Fill buttons need in order to be useful -->
 <div class="sheet" id="rolesheet">
   <div class="sheetbox">
-    <h3 id="roletitle">Which of these is this logger?</h3>
+    <h3>Which of these is this logger?</h3>
     <div class="sub" style="margin-bottom:14px">A <code>.dbc</code> says who
       <b>sends</b> each message, but not which of those nodes is the box you are
       holding &mdash; and that is the whole difference between a reading and a
       command. Answer it and <b>Fill</b> puts what your node sends on the
       <b>Send</b> tab and everything else on the <b>dashboard</b>.
-      <br><br>The answer is <b>per bus</b>: this logger is often a node on one
-      bus and only a listener on the other, and the two frame maps name
-      different nodes anyway.
       <br><br>Recording never changes: every frame that arrives is logged
       whoever the file says sends it.</div>
 
@@ -878,7 +973,7 @@ static const char PAGE_2[] PROGMEM = R"HTML(
       <h2>Longest signal name kept</h2>
       <div class="sub" style="margin:0 0 8px">The single biggest lever on the
         memory a map costs. Shorter names are <b>abbreviated</b>, not clipped
-        &mdash; <code>EngineCoolantTemperature</code> becomes <code>EngCoolTemp</code>
+        &mdash; <code>CoolantTemperature</code> becomes <code>ClntTmprtr</code>
         &mdash; and the layout references are rewritten to match, so nothing
         stops resolving.</div>
       <div class="step" id="webnm"></div>
@@ -887,12 +982,13 @@ static const char PAGE_2[] PROGMEM = R"HTML(
     <div id="webfix"></div>
 
     <div class="acts">
+      <button id="web_trim">Trim the map to fit</button>
       <button id="web_close" class="pri">Done</button>
     </div>
   </div>
 </div>
 
-<input type="file" id="filepick" accept=".bundle,.cfg,.txt,text/plain" hidden>
+<input type="file" id="filepick" accept=".cfg,.txt,text/plain" hidden>
 <input type="file" id="dbcpick" accept=".dbc,text/plain" hidden>
 )HTML";
 
@@ -943,12 +1039,7 @@ function hms(s){
  *  first. The device re-serialises whatever it receives, so its writer stays
  *  the one that decides the canonical form.
  * -------------------------------------------------------------------------*/
-/* roles[] is indexed 0-based by bus, like DBCS[]. One per bus and not one
-   shared answer: each bus has its own frame map and so its own BU_ node list,
-   and this logger is very often a node on one bus and a pure listener on the
-   other. A single role could not even be read - the button said "Role: Tester"
-   without saying which bus that was about. */
-var CFG = { cols:4, rows:2, poll:200, roles:['',''], cells:{}, tx:{} };
+var CFG = { cols:4, rows:2, poll:200, role:'', cells:{}, tx:{} };
 /* How many cells this firmware can store. Told to us by /api/dash rather than
    written down here, so the two cannot drift apart. */
 var MAXCELLS = 48, MAXSEND = 32;
@@ -1024,7 +1115,7 @@ function busOr(v){
 }
 
 function parseCfg(text){
-  var c = { cols:4, rows:2, poll:200, roles:['',''], cells:{}, tx:{} };
+  var c = { cols:4, rows:2, poll:200, role:'', cells:{}, tx:{} };
   text.split(/\r?\n/).forEach(function(line){
     line = line.replace(/^\s+/, '');
     if(!line || line[0] === '#') return;
@@ -1040,16 +1131,8 @@ function parseCfg(text){
       c.poll = Math.max(100, Math.min(5000, parseInt(rest, 10) || 200));
     } else if(kw === 'role' || kw === 'node'){
       /* 'node' is what this was called in an earlier version. Reading both
-         means a setup file from any of them keeps its answer.
-
-         The name comes first and an optional bus= follows, in the same form
-         and with the same default as a cell: absent means bus 1. So every
-         `role "Tester"` line ever written still means what it meant. */
-      var rm = rest.match(/^\s*("([^"]*)"|\S+)\s*(.*)$/);
-      if(rm){
-        c.roles[busOr(pairs(rm[3] || '').bus) - 1] =
-          (rm[2] !== undefined ? rm[2] : rm[1]);
-      }
+         means a setup file from any of them keeps its answer. */
+      c.role = rest.trim().replace(/^"|"$/g, '');
     } else if(kw === 'cell' || kw === 'send'){
       var sp2 = rest.indexOf(' ');
       if(sp2 < 0) return;
@@ -1105,12 +1188,7 @@ function trimNum(v){
 
 function dumpCfg(){
   var out = ['version 1', 'grid ' + CFG.cols + ' ' + CFG.rows, 'poll ' + CFG.poll];
-  /* One line per bus with an answer, bus= only when it is not bus 1 - the
-     rule the cells and setpoints follow, and the firmware writes it the same
-     way. */
-  CFG.roles.forEach(function(r, i){
-    if(r) out.push('role ' + quote(r) + (i ? ' bus=' + (i + 1) : ''));
-  });
+  if(CFG.role) out.push('role ' + quote(CFG.role));
   Object.keys(CFG.cells).map(Number).sort(function(a,b){return a-b;}).forEach(function(i){
     var c = CFG.cells[i];
     if(!c || !c.sig) return;
@@ -1596,6 +1674,33 @@ function showTab(name){
   startPolls();
 }
 function stopPolls(){ timers.forEach(clearInterval); timers = []; }
+
+/* One request per poll at a time. setInterval fires on the clock, not on the
+   answer: at a 200 ms dashboard poll and a reply that takes 400 ms to 1.5 s
+   (a weak link, a busy logger) the unanswered requests pile up in the browser
+   until Chrome refuses new ones outright - net::ERR_INSUFFICIENT_RESOURCES,
+   every fetch failing in a millisecond, and "connection lost" on a logger that
+   was answering the whole time (soak 168, v2.1.20). A tick that finds its
+   previous request still out is skipped; one stuck for 10 s is abandoned. */
+var inFlight = {};
+function polled(name, fn){
+  return function(){
+    /* Share logs running: the logger serves one request at a time, and the
+       polls piling up behind each piece held its heap under the send gate -
+       every piece then timed out (4 s) and a 210 KB log took 140 s. */
+    if(s_sharing) return;
+    var t = inFlight[name];
+    if(t && Date.now() - t < 10000) return;
+    inFlight[name] = Date.now();
+    var done = function(){ inFlight[name] = 0; };
+    var p = fn();
+    if(p && p.then) p.then(done, done); else done();
+  };
+}
+var pollDashG = polled('dash', function(){ return pollDash(); });
+var pollStatusG = polled('status', function(){ return pollStatus(); });
+var pollLogG = polled('log', function(){ return pollLog(); });
+
 function startPolls(){
   stopPolls();
   if(document.hidden) return;
@@ -1605,18 +1710,18 @@ function startPolls(){
        - the cells are placeholders being dragged around - so the fast poll is
        pointless work for the logger. Drop to a heartbeat that only keeps the
        health cards and the connection indicator honest. */
-    pollDash();
-    timers.push(setInterval(pollDash, EDIT ? 2000 : CFG.poll));
+    pollDashG();
+    timers.push(setInterval(pollDashG, EDIT ? 2000 : CFG.poll));
   } else if(TAB === 'bus'){
-    pollStatus();
-    timers.push(setInterval(pollStatus, 600));
+    pollStatusG();
+    timers.push(setInterval(pollStatusG, 600));
   } else if(TAB === 'send'){
-    pollDash();
-    timers.push(setInterval(pollDash, 700));
+    pollDashG();
+    timers.push(setInterval(pollDashG, 700));
   } else {
-    pollLog(); pollDash();
-    timers.push(setInterval(pollLog, 700));
-    timers.push(setInterval(pollDash, 3000));
+    pollLogG(); pollDashG();
+    timers.push(setInterval(pollLogG, 700));
+    timers.push(setInterval(pollDashG, 3000));
   }
 }
 document.addEventListener('visibilitychange', startPolls);
@@ -1753,9 +1858,10 @@ function paintHealth(d){
 
   if(!d.sd){ setDot('d_sd','bad'); q('t_sd').textContent = 'NOT FOUND';
              q('s_sd').textContent = 'Insert a FAT32 card and restart'; }
-  else if(d.sdErr){ setDot('d_sd','bad'); q('t_sd').textContent = 'WRITE ERROR';
-             q('s_sd').textContent = (d.sdLost ? d.sdLost + ' KB of rows not '
-               + 'recorded - ' : '') + 'card may be full or was removed'; }
+  else if(d.sdErr && d.sdLostKb){ setDot('d_sd','bad'); q('t_sd').textContent = 'DATA LOST';
+             q('s_sd').textContent = d.sdLostKb + ' KB not written - ' + d.sdFail + ' failed writes, ' + d.sdRec + ' recovered'; }
+  else if(d.sdErr){ setDot('d_sd','warn'); q('t_sd').textContent = 'RECOVERED';
+             q('s_sd').textContent = d.sdFail + ' failed write(s), all recovered - check the card wiring'; }
   else { setDot('d_sd','ok'); q('t_sd').textContent = 'READY';
              q('s_sd').textContent = d.sdType + ', ' + (d.sdMB/1024).toFixed(1) + ' GB'; }
 
@@ -1832,15 +1938,57 @@ function paintHealth(d){
   /* Drain time against the 200 us deadline. Shown always, not only when it has
      gone wrong: the margin is the claim, so it should be visible while it
      holds rather than appearing only once it does not. */
+  if(q('cocard')){
+    if(d.coState === undefined){
+      q('cocard').hidden = true;
+    } else {
+      q('cocard').hidden = false;
+      q('t_co').textContent = d.coState;
+      // "6/6 written" is the whole diagnosis when a sensor stays quiet: all six
+      // and still nothing means the node is wrong, fewer than six means it did
+      // not accept its configuration.
+      q('s_co').textContent = 'node ' + d.coNode + ' \u00b7 ' +
+        d.coSdo + '/' + d.coSdoN + ' objects written';
+      setDot('d_co', d.coState === 'running'
+                       ? (d.coSdo === d.coSdoN ? 'ok' : 'warn')
+                       : 'warn');
+    }
+  }
+
+  /* System health: is the logger keeping up with whatever is connected?
+     Every input is a share of a fixed resource, so the verdict does not
+     depend on how many sensors there are or how fast they send:
+       frame queue  - every stall anywhere (CPU, card, Wi-Fi) becomes depth
+       core 1 idle  - what is left after reading, decoding and writing
+       data lost    - controller overflow, queue drops, card bytes
+       card faults  - failed writes, even recovered ones
+     The meter is the busiest of the first two. */
   if(q('t_drain')){
-    var us = d.drain || 0, pct = Math.min(us / 2, 100);
-    q('t_drain').textContent = us + ' \u00b5s';
-    q('s_drain').textContent = 'worst drain of both controllers, deadline 200 \u00b5s' +
-      (d.qPeak !== undefined ? ' \u00b7 queue peak ' + d.qPeak + '/' + d.qLen : '');
-    setDot('d_drain', us < 120 ? 'ok' : (us < 200 ? 'warn' : 'bad'));
+    var qp = d.qLen ? Math.round(100 * (d.qPeak || 0) / d.qLen) : 0;
+    var busy = d.idle !== undefined ? Math.round(100 - d.idle / 10) : 0;
+    var use = Math.max(qp, busy), lost = (d.lost || 0) + (d.sdLostKb || 0);
+    var lvl, word;
+    if(lost){ lvl = 'bad'; word = 'DATA LOST'; }
+    else if(qp >= 80 || busy >= 95){ lvl = 'bad'; word = 'AT RISK'; }
+    else if(d.sdFail){ lvl = 'warn'; word = 'CARD FAULT'; }
+    else if(qp >= 50 || busy >= 85){ lvl = 'warn'; word = 'TIGHT'; }
+    else { lvl = 'ok'; word = 'HEALTHY'; }
+    q('t_drain').textContent = word;
+    var hparts = ['queue peak ' + qp + '%', 'core 1 busy ' + busy + '%'];
+    if(d.cpu0 !== undefined) hparts.push('core 0 busy ' + Math.round(d.cpu0 / 10) + '%');
+    if(lost) hparts.unshift((d.lost ? d.lost + ' frame(s)' : '') +
+      (d.lost && d.sdLostKb ? ' + ' : '') + (d.sdLostKb ? d.sdLostKb + ' KB' : '') + ' lost');
+    if(d.sdFail) hparts.push(d.sdFail + ' card write(s) failed, last at ' +
+      hms(d.sdFailAt || 0) + ': ' + d.sdFailGot + ' of ' + d.sdFailWant +
+      ' B in ' + Math.round((d.sdFailUs || 0) / 1000) + ' ms' +
+      (d.sdRec >= d.sdFail ? ', recovered' : ''));
+    else if(d.wrMax) hparts.push('slowest card write ' + Math.round(d.wrMax / 1000) + ' ms');
+    q('s_drain').textContent = hparts.join(' · ');
+    hdetRefresh();
+    setDot('d_drain', lvl);
     var db = q('drainbar');
-    db.style.width = pct + '%';
-    db.style.background = us < 120 ? 'var(--ok)' : (us < 200 ? 'var(--warn)' : 'var(--bad)');
+    db.style.width = Math.min(use, 100) + '%';
+    db.style.background = 'var(--' + lvl + ')';
   }
 
   if(d.rec){
@@ -1947,7 +2095,7 @@ function paintSigs(list, mapped, bus){
 }
 
 function pollStatus(){
-  return fetch('/api/status').then(function(r){ return r.json(); }).then(function(d){
+  return fetch('/api/status?bus=' + BUS).then(function(r){ return r.json(); }).then(function(d){
     fails = 0;
     paintHealth(d);
 
@@ -1974,12 +2122,7 @@ function pollStatus(){
       : 'every identifier seen on CAN ' + b.b + ' since the recording started';
 
     q('s_buspick').textContent = all.map(function(x){
-      /* Where the bit rate came from, when it was not simply configured: a
-         rate the bus confirmed and a rate nothing confirmed are worth
-         different amounts of trust, and only the second one is a reason to go
-         and look at CANn_BITRATE_KBPS. */
-      var how = !x.auto ? '' : (x.autoOk ? ' detected' : ' assumed');
-      return 'CAN ' + x.b + ': ' + (x.on ? (x.kbps + ' kbit/s' + how + ', ' +
+      return 'CAN ' + x.b + ': ' + (x.on ? (x.kbps + ' kbit/s, ' +
              (x.alive ? x.fps.toLocaleString() + ' frames/s' : 'quiet'))
              : (x.en ? 'not detected' : 'off'));
     }).join('   \u00b7   ');
@@ -2027,22 +2170,12 @@ function pollLog(){
  * The delay is what keeps it cheap. Dragging a cell across the grid is one
  * write when you let go, not one per frame. */
 var saveTimer = null;
-var cfgDirty = false;
 function markDirty(){
-  cfgDirty = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveCfg, 1200);
 }
-/* A change still waiting for its save, sent now. Anything that acts on the
-   layout the server holds - trimming a frame map, Preview, Export - goes
-   through this first: a trim that ran against the layout from a second ago
-   would drop the message behind the cell or setpoint just added. */
-function flushCfg(){
-  return cfgDirty ? saveCfg() : Promise.resolve();
-}
 function saveCfg(){
   clearTimeout(saveTimer);
-  cfgDirty = false;
   return fetch('/api/dash/cfg', {method:'POST', body:dumpCfg()})
     .then(function(r){ return r.json(); })
     .then(function(d){
@@ -2188,13 +2321,7 @@ function fillCells(source){
   return Promise.all(jobs).then(function(res){
     var live = {};
     if(source === 'bus'){
-      /* Out of THIS bus's element of the status payload. There is no top-level
-         "sig" any more - the live-signal list moved inside can[] when the
-         second bus arrived, and reading the old place silently produced an
-         empty set: "Fill from bus" then ordered by nothing and capped nothing,
-         which is exactly the button's whole reason to exist. */
-      var me = (res[1].can || []).filter(function(b){ return b.b === EDBUS; })[0];
-      ((me && me.sig) || []).forEach(function(s){ live[s.m + '.' + s.s] = 1; });
+      (res[1].sig || []).forEach(function(s){ live[s.m + '.' + s.s] = 1; });
     }
 
     if(!DBC.m.length){
@@ -2207,14 +2334,10 @@ function fillCells(source){
     Object.keys(CFG.cells).forEach(function(k){ taken[CFG.cells[k].sig] = 1; });
 
     var pick = [], skipped = 0;
-    /* The role of the bus whose map this is - DBC always belongs to EDBUS -
-       because a role is per bus and filling CAN2's signals against CAN1's
-       answer would split the wrong list. */
-    var role = roleOf(EDBUS);
     DBC.m.forEach(function(m){
       /* A message this logger is the one transmitting is a command, not a
          reading: its "value" is whatever we last wrote. */
-      if(role && m.tx === role){ skipped++; return; }
+      if(CFG.role && m.tx === CFG.role){ skipped++; return; }
       m.s.forEach(function(s){
         var ref = m.n + '.' + s.n;
         if(!taken[ref]) pick.push({ref:ref, s:s, live:live[ref] ? 1 : 0});
@@ -2253,7 +2376,7 @@ function fillCells(source){
             + 'change how it is drawn', 'ok');
     } else {
       toast('Filled from the frame map', added + ' cell(s) added'
-            + (skipped ? ', ' + skipped + ' message(s) ' + role
+            + (skipped ? ', ' + skipped + ' message(s) ' + CFG.role
                        + ' sends left for the Send tab' : '')
             + ' — drag them around, or tap one to change how it is drawn', 'ok');
     }
@@ -3694,14 +3817,14 @@ function txFillFromMap(){
 
   /* With a role set, only what this logger transmits: writing a frame the ECU
      is the one sending means two nodes talking over each other on one id. */
-  var list, role = roleOf(EDBUS);
+  var list;
   if(pick === 'all'){
     list = DBC.m.filter(function(m){
-      return (!role || m.tx === role) && m.s.length;
+      return (!CFG.role || m.tx === CFG.role) && m.s.length;
     });
     if(!list.length){
-      toast('Nothing to add', role
-        ? 'Nothing in CAN ' + EDBUS + "'s frame map is sent by " + role
+      toast('Nothing to add', CFG.role
+        ? 'Nothing in the frame map is sent by ' + CFG.role
         : 'The frame map has no messages', 'bad');
       return;
     }
@@ -3812,12 +3935,11 @@ function openTxEditBody(){
       /* The whole lot in one press, which is what most people want: a bus
          usually has one or two command frames and no reason to add them one
          at a time. */
-      var role = roleOf(EDBUS);
       var usable = DBC.m.filter(function(m){
-        return (!role || m.tx === role) && m.s.length;
+        return (!CFG.role || m.tx === CFG.role) && m.s.length;
       });
-      var all = el('option', null, role
-        ? 'every message ' + role + ' sends  (' + usable.length + ')'
+      var all = el('option', null, CFG.role
+        ? 'every message ' + CFG.role + ' sends  (' + usable.length + ')'
         : 'every message in the frame map  (' + usable.length + ')');
       all.value = 'all';
       sel.appendChild(all);
@@ -3827,13 +3949,13 @@ function openTxEditBody(){
          mistake - and blocking it outright would be wrong on a bus where the
          node is simply not powered. */
       var order = DBC.m.map(function(m, i){ return {m:m, i:i}; });
-      if(role){
+      if(CFG.role){
         order.sort(function(a, b){
-          return (b.m.tx === role ? 1 : 0) - (a.m.tx === role ? 1 : 0);
+          return (b.m.tx === CFG.role ? 1 : 0) - (a.m.tx === CFG.role ? 1 : 0);
         });
       }
       order.forEach(function(e2){
-        var m = e2.m, mine = !role || m.tx === role;
+        var m = e2.m, mine = !CFG.role || m.tx === CFG.role;
         var o = el('option', null, m.n + '  ' + m.id + '  ('
                    + m.s.length + ' signal' + (m.s.length === 1 ? '' : 's') + ')'
                    + (mine ? '' : '  — sent by ' + (m.tx || 'someone else')));
@@ -3846,7 +3968,7 @@ function openTxEditBody(){
       sel.onchange = function(){
         q('txfill').textContent =
           sel.value !== 'all'  ? 'Add every signal in this message' :
-          role                 ? 'Add every signal ' + role + ' sends'
+          CFG.role             ? 'Add every signal ' + CFG.role + ' sends'
                                : 'Add every signal in every message';
       };
       sel.onchange();
@@ -3866,6 +3988,167 @@ q('tabs').addEventListener('click', function(e){
 });
 
 q('customize').onclick = function(){ setEdit(true); };
+
+/* ---- health tile details on a phone (v2.1.54) ---------------------------
+   The strip hides each tile's .sub line to fit five across; a tap shows it in
+   #hdet, kept live while it is open. A second tap on the same tile closes. */
+var s_hsel = null;
+function hdetRefresh(){
+  if(!s_hsel) return;
+  var sub = s_hsel.querySelector('.sub'), big = s_hsel.querySelector('.big');
+  q('hdet_t').textContent = s_hsel.querySelector('h2').textContent + ' - ' + (big ? big.textContent : '');
+  q('hdet_s').textContent = (sub && sub.textContent) || 'no detail';
+}
+document.querySelectorAll('.grid5 .card').forEach(function(c){
+  c.addEventListener('click', function(){
+    if(!window.matchMedia('(max-width:560px)').matches) return;
+    if(s_hsel) s_hsel.classList.remove('sel');
+    if(s_hsel === c){ s_hsel = null; q('hdet').hidden = true; return; }
+    s_hsel = c; c.classList.add('sel'); q('hdet').hidden = false; hdetRefresh();
+  });
+});
+
+/* ---- Share logs (v2.1.54) -----------------------------------------------
+   The board lists the latest recording's .log/.meta and serves them in 32 KB
+   pieces; the zip is built HERE, deflated by the browser when it can
+   (CompressionStream), stored otherwise. Then the phone's share sheet if the
+   browser offers one for files, else a normal download. */
+var CRCT = (function(){ var t = new Uint32Array(256);
+  for(var n = 0; n < 256; n++){ var c = n; for(var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; }
+  return t; })();
+function crc32(u8){ var c = 0xFFFFFFFF; for(var i = 0; i < u8.length; i++) c = CRCT[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+async function deflate(u8){
+  if(typeof CompressionStream === 'undefined') return null;
+  try {
+    var cs = new CompressionStream('deflate-raw');
+    var out = new Response(new Blob([u8]).stream().pipeThrough(cs));
+    return new Uint8Array(await out.arrayBuffer());
+  } catch(e){ return null; }
+}
+async function makeZip(files){          /* files: [{name, data:Uint8Array}] */
+  var parts = [], central = [], off = 0, enc = new TextEncoder();
+  var now = new Date();
+  var dt = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+  var dd = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+  for(var i = 0; i < files.length; i++){
+    var f = files[i], nm = enc.encode(f.name), crc = crc32(f.data);
+    var z = await deflate(f.data), method = 8;
+    if(!z || z.length >= f.data.length){ z = f.data; method = 0; }
+    var h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
+    h.setUint16(8, method, true); h.setUint16(10, dt, true); h.setUint16(12, dd, true);
+    h.setUint32(14, crc, true); h.setUint32(18, z.length, true); h.setUint32(22, f.data.length, true);
+    h.setUint16(26, nm.length, true); h.setUint16(28, 0, true);
+    parts.push(h.buffer, nm, z);
+    var c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true);
+    c.setUint16(8, 0x0800, true); c.setUint16(10, method, true); c.setUint16(12, dt, true);
+    c.setUint16(14, dd, true); c.setUint32(16, crc, true); c.setUint32(20, z.length, true);
+    c.setUint32(24, f.data.length, true); c.setUint16(28, nm.length, true);
+    c.setUint32(42, off, true);
+    central.push(c.buffer, nm);
+    off += 30 + nm.length + z.length;
+  }
+  var csize = 0; central.forEach(function(b){ csize += b.byteLength; });
+  var e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, csize, true); e.setUint32(16, off, true);
+  return new Blob(parts.concat(central, [e.buffer]), {type: 'application/zip'});
+}
+var s_shareStat = {pieces: 0, busy: 0, cut: 0};   /* last share: for tests and the console */
+async function fetchLogFile(name, size, prog){
+  var out = new Uint8Array(size), off = 0, tries = 0;
+  while(off < size){
+    if(s_shareCancel) throw new Error('cancelled');
+    var r = null, b = null;
+    try {
+      r = await fetch('/api/logs/get?f=' + encodeURIComponent(name) + '&off=' + off + '&len=16384' + (s_shareDir ? '&dir=' + s_shareDir : ''), {cache: 'no-store'});
+      if(r.ok) b = new Uint8Array(await r.arrayBuffer());
+    } catch(e){ r = null; }        /* cut short: the board gave up on a slow send */
+    if(!r) s_shareStat.cut++; else if(r.status === 503) s_shareStat.busy++; else s_shareStat.pieces++;
+    if((!r || r.status === 503) && tries++ < 600){ shpBusy(); await new Promise(function(ok){ setTimeout(ok, 400); }); continue; }
+    if(!r) throw new Error(name + ': no answer');
+    if(!r.ok) throw new Error(name + ': HTTP ' + r.status);
+    if(!b.length) break;
+    out.set(b.subarray(0, Math.min(b.length, size - off)), off);
+    off += b.length; tries = 0;
+    prog(b.length);
+  }
+  return out.subarray(0, off);
+}
+var s_shareCancel = false, s_shareRec = false;
+/* test only: /?sharedir=rec0033 shares that older recording (see shareFolder) */
+var s_shareDir = (location.search.match(/[?&]sharedir=(rec[0-9]{1,5})/) || [])[1] || '';
+function shpSize(n){ return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+function shpTime(s){ s = Math.max(1, Math.round(s)); return s < 60 ? s + ' s' : Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) + ' min'; }
+function shpShow(on){ q('shprog').hidden = !on; q('shprog').classList.remove('zip'); if(on){ q('shp_bar').style.width = '0'; q('shp_t').textContent = 'Reading logs'; q('shp_eta').textContent = 'starting...'; q('shp_s').textContent = '\u00a0'; } }
+function shpUpdate(got, total){
+  var pct = Math.min(100, 100 * got / Math.max(total, 1)), sec = (Date.now() - s_shareStat.t0) / 1000;
+  q('shp_bar').style.width = pct.toFixed(1) + '%';
+  q('shp_t').textContent = 'Reading ' + Math.floor(pct) + '%';
+  q('shp_s').textContent = shpSize(got) + ' of ' + shpSize(total) + (s_shareRec && total > 1048576 ? ' - the recording keeps running and has priority, so this can take minutes' : '');
+  /* ETA only once there is a few seconds of rate to go on */
+  q('shp_eta').textContent = (sec > 3 && got > 0) ? 'about ' + shpTime((total - got) / (got / sec)) + ' left' : 'estimating...';
+}
+function shpBusy(){ q('shp_eta').textContent = 'board busy, waiting...'; }
+var s_sharing = false, s_ready = null;     /* s_ready: a zip waiting for a 2nd tap */
+async function shareFile(file){
+  await navigator.share({files: [file], title: file.name});
+  toast('Logs shared', ' ' + file.name);
+}
+q('sharelogs').onclick = async function(){
+  if(s_sharing) return;
+  if(s_ready){                                /* a fresh tap: the share sheet is allowed now */
+    var f0 = s_ready; s_ready = null; q('sharelogs').textContent = 'Share logs';
+    try { await shareFile(f0); }
+    catch(e){ if(!e || e.name !== 'AbortError') toast('Share logs failed', ' ' + (e && e.message ? e.message : e), 'bad'); }
+    return;
+  }
+  var btn = q('sharelogs'), label = btn.textContent;
+  s_sharing = true; s_shareCancel = false; btn.disabled = true; shpShow(true);
+  s_shareStat = {pieces: 0, busy: 0, cut: 0, t0: Date.now()};
+  try {
+    var L = await (await fetch('/api/logs/list' + (s_shareDir ? '?dir=' + s_shareDir : ''), {cache: 'no-store'})).json();
+    if(!L.dir || !L.files.length) throw new Error('no recording on the card yet');
+    s_shareRec = !!L.rec;
+    var total = 0, got = 0; L.files.forEach(function(f){ total += f.s; });
+    shpUpdate(0, total);
+    var files = [];
+    for(var i = 0; i < L.files.length; i++){
+      var f = L.files[i];
+      var data = await fetchLogFile(f.n, f.s, function(n){
+        got += n; shpUpdate(got, total);
+        btn.textContent = 'Reading ' + Math.floor(100 * got / Math.max(total, 1)) + '%'; });
+      files.push({name: L.dir + '/' + f.n, data: data});
+    }
+    btn.textContent = 'Zipping...';
+    q('shprog').classList.add('zip'); q('shp_t').textContent = 'Zipping'; q('shp_eta').textContent = '';
+    var blob = await makeZip(files);
+    var fname = 'can-logger-' + L.dir + '-logs.zip';
+    var file = new File([blob], fname, {type: 'application/zip'});
+    if(navigator.canShare && navigator.canShare({files: [file]})){
+      try { await shareFile(file); return; }
+      catch(e){
+        if(e && e.name === 'AbortError') return;
+        /* Reading took too long after the tap for the browser to still allow
+           the share sheet: keep the zip, and the next tap shares it. */
+        if(e && e.name === 'NotAllowedError'){ s_ready = file; label = 'Tap to share'; return; }
+      }
+    }
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = fname;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 60000);
+    toast('Logs saved', ' ' + fname + ' (' + Math.round(blob.size / 1024) + ' KB) - share it from Downloads');
+  } catch(e){
+    if(s_shareCancel){ toast('Share logs cancelled', ''); return; }
+    toast('Share logs failed', ' ' + (e && e.message ? e.message : e), 'bad');
+  } finally {
+    s_sharing = false; btn.disabled = false; btn.textContent = label;
+    shpShow(false);
+  }
+};
+q('shp_cancel').onclick = function(){ s_shareCancel = true; q('shp_eta').textContent = 'cancelling...'; };
 q('donedit').onclick   = function(){ setEdit(false); };
 q('colplus').onclick   = function(){ step('cols', 1); };
 q('colminus').onclick  = function(){ step('cols', -1); };
@@ -3898,8 +4181,7 @@ function exportSetup(){
      plus the DBC_NAME_MAX this firmware was built with, and the logger unpacks
      it at boot - so moving a setup is copying one file instead of three that
      have to match. */
-  flushCfg().then(function(){ return fetch('/api/bundle'); })
-    .then(function(r){ return r.blob(); }).then(function(b){
+  fetch('/api/bundle').then(function(r){ return r.blob(); }).then(function(b){
     var a = el('a');
     a.href = URL.createObjectURL(b);
     a.download = 'logger.bundle';
@@ -3927,108 +4209,76 @@ document.querySelectorAll('.cfgimport').forEach(function(b){ b.onclick = importS
    a way that is not obvious: they quietly offer the wrong half. It sat in the
    setup-file sheet once, which is the last thing anyone opens, so by the time
    you met it the work it would have saved was already done by hand. */
-/* Which node this logger is on one bus, 1-based in, '' for none. */
-function roleOf(bus){ return CFG.roles[(bus || 1) - 1] || ''; }
-
-/* The bus the open role sheet is answering for. Held here rather than read
-   back off the sheet, so a sheet opened for CAN 2 cannot be answered into
-   CAN 1 by a poll repainting something underneath it. */
-var ROLEBUS = 1;
+function roleName(){ return CFG.role || ''; }
 
 function renderRoleBtn(){
-  Array.prototype.forEach.call(document.querySelectorAll('.rolebtn'),
-    function(b){
-      var r = roleOf(+b.dataset.bus);
-      b.textContent = 'Role: ' + (r || 'none');
-      b.classList.toggle('set', !!r);
-    });
+  q('rolebtn').textContent = 'Role: ' + (CFG.role || 'none');
+  q('rolebtn').classList.toggle('set', !!CFG.role);
 }
 
-function setRole(bus, v){
-  CFG.roles[bus - 1] = v || '';
+function setRole(v){
+  CFG.role = v || '';
   renderRoleBtn();
-  renderRoleSheet(bus);
+  renderRoleSheet();
   renderSend();          /* the Send tab's Fill list depends on it */
   markDirty();
 }
 
-function renderRoleSheet(bus){
+function renderRoleSheet(){
   var list = q('rolelist'), note = q('rolenote');
   list.innerHTML = '';
-  ROLEBUS = bus;
-  q('roletitle').textContent =
-    'Which of these is this logger on CAN ' + bus + '?';
-
-  /* THIS bus's map, whatever the cell editor happens to be pointed at: the
-     sheet was opened for one bus, and a node list out of the other one is a
-     different machine's. */
-  var db = DBCS[bus - 1] || { m: [], nodes: [] };
-  var have = roleOf(bus);
 
   var counts = {};
-  db.m.forEach(function(m){ if(m.tx) counts[m.tx] = (counts[m.tx] || 0) + 1; });
-  var nodes = db.nodes || [];
+  DBC.m.forEach(function(m){ if(m.tx) counts[m.tx] = (counts[m.tx] || 0) + 1; });
+  var nodes = DBC.nodes || [];
 
   /* Skip first and always available. On a machine that already works, none of
-     the nodes in the file IS this logger - and that stays the right answer for
-     ONE of the two buses even when the other one has a node to name. */
-  var skip = el('button', have ? null : 'pri',
-                'Skip \u2014 on CAN ' + bus + ' I am only listening');
-  skip.onclick = function(){ setRole(bus, ''); };
+     the nodes in the file IS this logger, and that is the common case. */
+  var skip = el('button', CFG.role ? null : 'pri',
+                'Skip — I am only listening');
+  skip.onclick = function(){ setRole(''); };
   list.appendChild(skip);
 
   nodes.forEach(function(n){
     var k = counts[n] || 0;
-    var b = el('button', have === n ? 'pri' : null,
+    var b = el('button', CFG.role === n ? 'pri' : null,
                n + '  (sends ' + k + ' message' + (k === 1 ? '' : 's') + ')');
-    b.onclick = function(){ setRole(bus, n); };
+    b.onclick = function(){ setRole(n); };
     list.appendChild(b);
   });
 
   if(!nodes.length){
-    note.innerHTML = 'CAN ' + bus + "'s frame map names no nodes in a "
-      + '<code>BU_</code> line, so there is nothing to choose from \u2014 both '
-      + 'Fill buttons will offer everything on this bus.';
+    note.innerHTML = 'This frame map names no nodes in a <code>BU_</code> line, '
+      + 'so there is nothing to choose from — both Fill buttons will offer '
+      + 'everything.';
     return;
   }
-  if(have){
-    var mine = db.m.filter(function(m){ return m.tx === have; })
-                   .map(function(m){ return m.n; });
+  if(CFG.role){
+    var mine = DBC.m.filter(function(m){ return m.tx === CFG.role; })
+                    .map(function(m){ return m.n; });
     note.innerHTML = mine.length
-      ? 'On CAN ' + bus + ', Fill on the Send tab offers <b>'
-        + mine.join('</b>, <b>')
+      ? 'Fill on the Send tab offers <b>' + mine.join('</b>, <b>')
         + '</b>. Fill on the dashboard offers everything else.'
-      : "Nothing in CAN " + bus + "'s frame map is sent by <b>" + have
-        + '</b>, so there is nothing for this logger to write on that bus.';
+      : 'Nothing in this frame map is sent by <b>' + CFG.role + '</b>, so there '
+        + 'is nothing for this logger to write.';
   } else {
-    note.innerHTML = 'Skipped \u2014 on CAN ' + bus + ' both Fill buttons offer '
-      + 'every message, and you sort out which is which. That is the right '
-      + 'answer when you are recording a machine that already works.';
+    note.innerHTML = 'Skipped — both Fill buttons offer every message, and you '
+      + 'sort out which is which. That is the right answer when you are '
+      + 'recording a machine that already works.';
   }
 }
 
-function openRole(bus){
-  /* Returns the promise: the sheet is only correct once THAT bus's frame map
-     has arrived, and callers - including the screenshot tool - have to be able
-     to wait for that rather than catching it half-built.
-
-     EDBUS is put back deliberately. loadDbc() moves it as a side effect, and
-     answering a question about CAN 2's role must not silently repoint the cell
-     editor at CAN 2 - that is a different piece of state, and the operator did
-     not touch it. */
-  bus = busOr(bus);
-  var keep = EDBUS;
-  return loadDbc(bus).then(function(){
-    EDBUS = keep;
-    renderRoleSheet(bus);
+function openRole(){
+  /* Returns the promise: the sheet is only correct once the frame map has
+     arrived, and callers - including the screenshot tool - have to be able to
+     wait for that rather than catching it half-built. */
+  return loadDbc().then(function(){
+    renderRoleSheet();
     q('rolesheet').classList.add('on');
   });
 }
 
-Array.prototype.forEach.call(document.querySelectorAll('.rolebtn'),
-  function(b){
-    b.onclick = function(){ openRole(+b.dataset.bus); };
-  });
+q('rolebtn').onclick   = openRole;
 q('role_close').onclick = function(){ q('rolesheet').classList.remove('on'); };
 q('rolesheet').onclick  = function(e){
   if(e.target === q('rolesheet')) q('rolesheet').classList.remove('on');
@@ -4068,7 +4318,7 @@ q('dbcpick').onchange = function(){
   fetch('/api/dbc?bus=' + target, {method:'POST', body:fd})
     .then(function(r){ return r.json(); })
     .then(function(d){
-      if(!d.ok){
+      if(!d.ok && !d.partial){   /* partial: on the card, but it needs a restart */
         toast('Frame map not loaded', d.err || 'the logger refused it', 'bad');
         return;
       }
@@ -4092,10 +4342,10 @@ q('dbcpick').onchange = function(){
            in the terminal, against whatever .dbc was on the command line, and
            a map loaded from this button never touched it. */
         loadWebSurv();
+        if(d.partial){ dbcPartial(d); return; }
         /* Straight into the question that has to be answered before either
-           Fill button is worth pressing - for the bus whose map just changed,
-           since that is the one whose node list is now different. */
-        return openRole(target);
+           Fill button is worth pressing. */
+        return openRole();
       });
     })
     .catch(function(){
@@ -4203,15 +4453,11 @@ function drawWebSheet(){
   if(rem.length){
     var c = el('div', 'card');
     c.appendChild(el('h2', null, 'Any one of these makes it certain'));
-    rem.forEach(function(r){
-      if(!r.action){ c.appendChild(el('div', 'sub', '· ' + r.text)); return; }
-      var b = el('button', null, r.text);
-      b.style.marginTop = '8px';
-      b.onclick = function(){ applyRemedy(r.action); };
-      c.appendChild(b);
-    });
+    rem.forEach(function(r){ c.appendChild(el('div', 'sub', '· ' + r.text)); });
     fx.appendChild(c);
   }
+  q('web_trim').style.display =
+    (d && d.can_trim && !d.guaranteed) ? '' : 'none';
 }
 
 q('webbtn').onclick = function(){
@@ -4225,12 +4471,13 @@ q('websheet').onclick  = function(e){
   if(e.target === q('websheet')) q('websheet').classList.remove('on');
 };
 
-/* A remedy the desk tool offered: trim one bus's map, or a shorter name
-   length. Trimming never drops a message the layout uses - the rest go
-   largest first - so it cannot empty the dashboard being designed. */
-function applyRemedy(action){
-  toast('Applying', 'working out the smaller setup');
-  flushCfg().then(function(){ return fetch(action, {method:'POST'}); })
+/* Prunes the map, abbreviates what is left, rewrites the layout references to
+   match, and hands back one bundle. The messages the layout USES are never
+   dropped - the rest go largest first - so trimming cannot empty the dashboard
+   that is being designed. */
+q('web_trim').onclick = function(){
+  toast('Trimming the frame map', 'pruning, abbreviating and rewriting refs');
+  fetch('/api/websurvival/trim', {method:'POST'})
     .then(function(r){ return r.json(); })
     .then(function(d){
       if(!d || !d.ok){
@@ -4258,15 +4505,13 @@ function applyRemedy(action){
            what run_tests.sh checks for, and weakening that check to allow one
            convenience would cost more than the sentence is worth. The reload
            below redraws the layout, so the change is visible anyway. */
-        toast(d.signals !== undefined ? 'Frame map trimmed' : 'Changed',
-              d.signals !== undefined
-                ? d.signals + ' signal(s) kept, ' + d.dropped + ' message(s) '
-                  + 'dropped — now guaranteed'
-                : 'the dashboard is now guaranteed', 'ok');
+        toast('Frame map trimmed',
+              d.signals + ' signal(s) kept, ' + d.dropped + ' dropped'
+              + ' — now guaranteed', 'ok');
       });
     })
-    .catch(function(){ toast('Not changed', 'the tool did not answer', 'bad'); });
-}
+    .catch(function(){ toast('Not trimmed', 'the tool did not answer', 'bad'); });
+};
 
 q('setupbtn').onclick = function(){
   /* Counted from the logger's own copy, not this browser's, so the sheet
@@ -4291,31 +4536,6 @@ q('cfgsheet').onclick = function(e){
 q('filepick').onchange = function(){
   var f = q('filepick').files[0];
   if(!f) return;
-  if(/\.bundle$/i.test(f.name)){
-    /* A whole setup. The logger stores it and restarts, because the bundle is
-       unpacked at boot and its name length sizes the frame map tables - so
-       there is nothing to redraw here, only a page to reload once it is back. */
-    var fd = new FormData();
-    fd.append('file', f, f.name);
-    fetch('/api/bundle', {method:'POST', body:fd})
-      .then(function(r){ return r.json(); })
-      .then(function(d){
-        q('filepick').value = '';
-        if(!d || !d.ok){
-          toast('Not imported', (d && d.err) || 'the logger refused it', 'bad');
-          return;
-        }
-        q('cfgsheet').classList.remove('on');
-        if(!d.reboot){ location.reload(); return; }
-        toast('Setup bundle imported', 'the logger is restarting to unpack '
-              + 'it - this page reloads in 20 s', 'ok');
-        setTimeout(function(){ location.reload(); }, 20000);
-      })
-      .catch(function(){
-        toast('Not imported', 'the logger did not answer', 'bad');
-      });
-    return;
-  }
   f.text().then(function(t){
     return fetch('/api/dash/cfg', {method:'POST', body:t});
   }).then(function(){
@@ -4470,42 +4690,12 @@ loadCfg().then(function(){ showTab(location.hash.slice(1) || 'dash'); });
    opens a sheet. A logger without the endpoint leaves the badge blank
    rather than showing an error - see loadWebSurv(). */
 loadWebSurv();
-
-/* Preview. /api/desk exists only in the desk tool, so on a logger this
-   request 404s and the button stays hidden. In Preview the page shows what
-   the logger would load from the bundle Export writes: names shortened to
-   the chosen length, a map cut down if it cannot be held whole, and cells
-   that would no longer resolve left out. */
-var DESK = null;
-function drawPrevBtn(){
-  var b = q('prevbtn');
-  b.hidden = !DESK;
-  if(!DESK) return;
-  b.textContent = DESK.preview ? 'Preview: ON' : 'Preview';
-  b.className = 'hbtn' + (DESK.preview ? ' set' : '');
-}
-fetch('/api/desk').then(function(r){ return r.ok ? r.json() : null; })
-  .then(function(x){ DESK = x; drawPrevBtn(); })
-  .catch(function(){});
-q('prevbtn').onclick = function(){
-  var on = DESK && DESK.preview ? 0 : 1;
-  flushCfg().then(function(){
-    return fetch('/api/desk?preview=' + on, {method:'POST'});
-  })
-    .then(function(r){ return r.json(); })
-    .then(function(x){
-      DESK = x;
-      drawPrevBtn();
-      DBCS[0] = null; DBCS[1] = null;
-      return Promise.all([loadDbc(1, true), loadDbc(2, true)])
-        .then(loadCfg).then(loadWebSurv).then(function(){
-          toast(on ? 'Preview - as the logger will load it'
-                   : 'Back to the design',
-                on ? x.summary + '. Changes made here are not kept.'
-                   : 'full names and full frame maps', 'ok');
-        });
-    });
-};
+/* The logger has no clock: this phone's is the only one in the cab. Sent once
+   the page is up and every 10 minutes; the logger writes it into the .log
+   once, so every CSV timestamp can be turned into real time afterwards. */
+function sendClock(){ fetch('/api/time?ms=' + Date.now()).catch(function(){}); }
+setTimeout(sendClock, 2000);
+setInterval(sendClock, 600000);
 </script>
 </body></html>
 )HTML";

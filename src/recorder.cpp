@@ -1833,7 +1833,7 @@ static void statusTick() {
 #endif
     "prof: core1 can=%lu.%lu%% writer=%lu.%lu%% (sd %lu.%lu%%) loop=%lu.%lu%% "
     "idle=%lu.%lu%% (span est %lu%%) cpu0=%lu.%lu%% cpu1=%lu.%lu%% wd=%lu | %lu frames/s x %lu.%lu rows = %lu rows/s @ %lu.%lu us/row "
-    "| %lu flush/s @ %lu us | web %lu/s%s",
+    "| %lu flush/s @ %lu us | web %lu/s",
     (unsigned long)(g_rec.canPermille    / 10), (unsigned long)(g_rec.canPermille    % 10),
     (unsigned long)(g_rec.writerPermille / 10), (unsigned long)(g_rec.writerPermille % 10),
     (unsigned long)(g_rec.sdPermille     / 10), (unsigned long)(g_rec.sdPermille     % 10),

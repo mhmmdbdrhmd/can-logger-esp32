@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.2.1 — fix a crash once the recording starts writing rows
+
+v2.2.0 crashed about a second after the first CSV row on any board where the
+CANopen bring-up holds the rows back, and the OTA safety net then put the
+previous image back. The once-a-second profile line in `recorder.cpp` still
+ended in a `%s` whose argument had been removed, so `vsnprintf` read a random
+pointer; whether it crashed depended on what was left on the stack.
+
+- The stray `%s` is gone.
+- `-Werror=format` in `platformio.ini`: a format string that does not match its
+  arguments now fails the build. (`logPost` already declared itself
+  printf-style, so the compiler had been warning; nothing read the warning.)
+
+Verified on hardware: bring-up 6/6, OTA confirmed after 60 s, 0 frames lost,
+Share logs complete, every recorded row well-formed.
+
 ## v2.2.0 — CANopen bring-up, Share logs, and a recorder that survives a bad write
 
 A firmware line that ran on hardware for months, merged back. Everything below

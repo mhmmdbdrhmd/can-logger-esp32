@@ -1,4 +1,10 @@
 #include "mcp2515.h"
+#if defined(ARDUINO_ARCH_ESP32)
+#include "soc/spi_struct.h"
+portMUX_TYPE g_mcpMux = portMUX_INITIALIZER_UNLOCKED;
+#include "soc/gpio_struct.h"
+#include <string.h>
+#endif
 
 /* ---- SPI instructions (datasheet table 12-1) ---------------------------- */
 #define CMD_RESET        0xC0
@@ -75,7 +81,38 @@ MCP2515::MCP2515(SPIClass &spi, int8_t csPin, uint32_t spiHz)
  *  deadline is missed; per block it is ~115 us and there is 40 % margin. On
  *  one bus this was invisible slack. On two it is the whole design.
  * ---------------------------------------------------------------------- */
-void MCP2515::xfer(const uint8_t *tx, uint8_t *rx, size_t n) {
+/* IRAM fast path, used once begin() has configured the bus.
+ *
+ * Soak 184 (v2.1.36): reads of the controller took up to 850 us while the web
+ * server streamed the page - no other task ran, interrupts were never off
+ * (core-1 tick monitor), no flash operation. The CAN code runs from flash
+ * through core 1's cache, and the page served from flash on the same core
+ * evicts it: every instruction of the read path becomes a flash fetch. In
+ * IRAM it cannot be evicted. The Arduino SPI driver lives in flash, so the
+ * transfer itself is done here, mirroring its __spiTransferBytes() on the
+ * VSPI block (SPI3) - clock, mode and full-duplex set up by the Arduino
+ * path during begin() persist in the block's registers. Only the CAN task
+ * uses VSPI after setup, so its bus mutex is not needed here. */
+void IRAM_ATTR MCP2515::xfer(const uint8_t *tx, uint8_t *rx, size_t n) {
+#if defined(ARDUINO_ARCH_ESP32)
+  if (_fast && n <= 64) {
+    portENTER_CRITICAL_SAFE(&g_mcpMux);
+    uint32_t w[16];
+    const uint32_t words = (uint32_t)((n + 3) / 4);
+    memcpy(w, tx, n);
+    if (_cs < 32) GPIO.out_w1tc = (1UL << _cs); else GPIO.out1_w1tc.val = (1UL << (_cs - 32));
+    SPI3.mosi_dlen.usr_mosi_dbitlen = (uint32_t)(n * 8 - 1);
+    SPI3.miso_dlen.usr_miso_dbitlen = (uint32_t)(n * 8 - 1);
+    for (uint32_t i = 0; i < words; i++) SPI3.data_buf[i] = w[i];
+    SPI3.cmd.usr = 1;
+    while (SPI3.cmd.usr) { }
+    for (uint32_t i = 0; i < words; i++) w[i] = SPI3.data_buf[i];
+    if (_cs < 32) GPIO.out_w1ts = (1UL << _cs); else GPIO.out1_w1ts.val = (1UL << (_cs - 32));
+    portEXIT_CRITICAL_SAFE(&g_mcpMux);
+    memcpy(rx, w, n);
+    return;
+  }
+#endif
   _spi.beginTransaction(_cfg);
   select();
   _spi.transferBytes(tx, rx, (uint32_t)n);
@@ -90,7 +127,7 @@ void MCP2515::reset() {
   delay(10);                       /* datasheet: oscillator start-up time */
 }
 
-uint8_t MCP2515::readReg(uint8_t addr) {
+uint8_t IRAM_ATTR MCP2515::readReg(uint8_t addr) {
   const uint8_t tx[3] = { CMD_READ, addr, 0x00 };
   uint8_t rx[3];
   xfer(tx, rx, 3);
@@ -103,13 +140,13 @@ void MCP2515::writeReg(uint8_t addr, uint8_t val) {
   xfer(tx, rx, 3);
 }
 
-void MCP2515::modifyReg(uint8_t addr, uint8_t mask, uint8_t val) {
+void IRAM_ATTR MCP2515::modifyReg(uint8_t addr, uint8_t mask, uint8_t val) {
   const uint8_t tx[4] = { CMD_BIT_MODIFY, addr, mask, val };
   uint8_t rx[4];
   xfer(tx, rx, 4);
 }
 
-uint8_t MCP2515::readStatus() {
+uint8_t IRAM_ATTR MCP2515::readStatus() {
   const uint8_t tx[2] = { CMD_READ_STATUS, 0x00 };
   uint8_t rx[2];
   xfer(tx, rx, 2);
@@ -204,6 +241,15 @@ bool MCP2515::begin(uint16_t bitrateKbps, uint8_t crystalMHz) {
   writeReg(REG_CANINTE, INT_RX0 | INT_RX1 | INT_ERR | INT_MERR);
   writeReg(REG_CANINTF, 0x00);
 
+  /* The bus is configured; from here on xfer() takes the IRAM path. Proved
+   * on the hardware before it is trusted: the loopback of a register write
+   * through the fast path must read back. */
+  _fast = true;
+  writeReg(REG_CNF1, 0x5A);
+  const bool fastOk = readReg(REG_CNF1) == 0x5A;
+  _fast = fastOk;
+  if (!setBitrate(bitrateKbps, crystalMHz)) return false;
+
   /* Stays in configuration mode - silent, receiving nothing - until
    * startReceiving() is called. */
   return true;
@@ -224,6 +270,13 @@ bool MCP2515::startReceiving(bool listenOnly) {
 }
 
 uint8_t MCP2515::interruptFlags() { return readReg(REG_CANINTF); }
+
+bool MCP2515::rebitrate(uint16_t kbps, uint8_t crystalMHz, bool listenOnly) {
+  if (!setMode(MODE_CONFIG)) return false;
+  if (!setBitrate(kbps, crystalMHz)) return false;
+  return startReceiving(listenOnly);
+}
+
 
 /* See setBusyHook() in the header for why this exists. Static, and guarded
  * against re-entry: the hook drains the controllers, and a drain must never be
@@ -250,7 +303,7 @@ static inline void busyWait100us() {
   delayMicroseconds(100);
 }
 
-uint8_t MCP2515::clearErrorInterrupts() {
+uint8_t IRAM_ATTR MCP2515::clearErrorInterrupts() {
   const uint8_t sticky = readReg(REG_CANINTF) & (uint8_t)~(INT_RX0 | INT_RX1);
   if (sticky) {
     /* Bit-modify rather than a plain write: a receive buffer may fill between
@@ -265,19 +318,28 @@ bool MCP2515::framePending() {
   return (readStatus() & (INT_RX0 | INT_RX1)) != 0;
 }
 
-bool MCP2515::readFrame(CanFrame &out) {
+bool IRAM_ATTR MCP2515::readFrame(CanFrame &out) {
+  /* Status and read as one unit: an interrupt-side read between the two
+   * would empty the buffer this call is about to read, and it would come
+   * back as a duplicate of a stale frame. */
+#if defined(ARDUINO_ARCH_ESP32)
+  if (_fast) portENTER_CRITICAL_SAFE(&g_mcpMux);
+#endif
   uint8_t st = readStatus();
-  uint8_t cmd;
+  uint8_t cmd = 0;
 
   if      (st & INT_RX0) cmd = CMD_READ_RX0;
   else if (st & INT_RX1) cmd = CMD_READ_RX1;
-  else                   return false;
 
   /* One burst: SIDH, SIDL, EID8, EID0, DLC, D0..D7. Terminating the
    * transaction also clears the matching RXnIF flag in hardware. */
   uint8_t tx[14] = { cmd };        /* the rest stay zero: we are only reading */
   uint8_t rx[14];
-  xfer(tx, rx, 14);
+  if (cmd) xfer(tx, rx, 14);
+#if defined(ARDUINO_ARCH_ESP32)
+  if (_fast) portEXIT_CRITICAL_SAFE(&g_mcpMux);
+#endif
+  if (!cmd) return false;
   const uint8_t *b = rx + 1;
 
   const uint8_t sidh = b[0], sidl = b[1], dlc = b[4];
@@ -302,7 +364,7 @@ bool MCP2515::readFrame(CanFrame &out) {
   return true;
 }
 
-uint8_t MCP2515::takeRxOverflow() {
+uint8_t IRAM_ATTR MCP2515::takeRxOverflow() {
   uint8_t eflg = readReg(REG_EFLG) & (EFLG_RX0OVR | EFLG_RX1OVR);
   if (eflg) modifyReg(REG_EFLG, EFLG_RX0OVR | EFLG_RX1OVR, 0x00);
   return eflg;

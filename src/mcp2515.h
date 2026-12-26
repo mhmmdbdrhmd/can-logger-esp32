@@ -13,6 +13,15 @@
 
 #include <Arduino.h>
 #include <SPI.h>
+#include "config.h"
+
+#if defined(ARDUINO_ARCH_ESP32)
+/* Guards the controllers' SPI fast path. The receive interrupt reads frames
+ * itself (see canIsrBody in app.cpp), so a task-side access must not be split
+ * by it: every fast-path transaction, and readFrame's status+read pair as a
+ * whole, runs inside this (recursive, same-core) critical section. */
+extern portMUX_TYPE g_mcpMux;
+#endif
 
 struct CanFrame {
   uint64_t esp_us;    /* host timestamp captured in the INT service routine  */
@@ -72,11 +81,15 @@ public:
    * starts listening. If reception began here, every boot would lose frames in
    * the gap before the reader task and the interrupt exist. */
   bool begin(uint16_t bitrateKbps, uint8_t crystalMHz);
+  bool fastPath() const { return _fast; }
 
   /* Opens the bus. Call this LAST, once the reader task is running and the
    * interrupt is attached, so the very first frame is already being watched
    * for. */
   bool startReceiving(bool listenOnly);
+  /* Change the bit rate of a running controller: config mode, new timing,
+   * back to receiving. Interrupt must be detached by the caller. */
+  bool rebitrate(uint16_t kbps, uint8_t crystalMHz, bool listenOnly);
 
   /* True while at least one of the two receive buffers holds a frame. */
   bool framePending();
@@ -155,8 +168,10 @@ public:
    * An MCP2515 holds two frames. At 250 kbit/s a third arrives about 5.8 ms
    * after the first on a bus running 343 frames/s, so a single 20 ms wait is
    * three lost frames - reported as a controller overflow, with no hint that a
-   * transmit caused it. Any Send from the dashboard during a recording - or a
-   * cyclic setpoint - lands in exactly that window.
+   * transmit caused it. The old single-bus firmware never showed this because
+   * it did all of its transmitting before attachInterrupt() and before the
+   * recording started; this one brings a CANopen node up a second INTO the
+   * recording, and pays for it in dropped frames.
    *
    * The hook is called between register polls inside that wait - never inside
    * an SPI transaction - and is expected to drain every controller. It is
@@ -167,10 +182,9 @@ public:
    * what the host tests use. */
   typedef void (*BusyHook)(void *ctx);
   static void setBusyHook(BusyHook hook, void *ctx);
-
-  /* Runs the hook once, now, if one is installed. For the work a caller does
-   * after a send - logging, bookkeeping - which is also time in which nothing
-   * is being received. */
+  /* Runs the hook once, re-entrancy guarded. Called from the send path
+   * after every lost arbitration and after the send itself, so a Send
+   * never costs a received frame. */
   static void serviceBusy();
 
   /* Sends one frame and waits for the controller to finish with it. Blocks for
@@ -191,6 +205,10 @@ private:
   SPIClass  &_spi;
   int8_t     _cs;
   SPISettings _cfg;
+
+  /* Set at the end of begin(): from then on xfer() drives the SPI block's
+   * registers directly from IRAM (see xfer in mcp2515.cpp). */
+  bool       _fast = false;
 
   inline void select()   { digitalWrite(_cs, LOW);  }
   inline void deselect() { digitalWrite(_cs, HIGH); }

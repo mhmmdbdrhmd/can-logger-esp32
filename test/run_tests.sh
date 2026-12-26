@@ -144,8 +144,8 @@ bad |= bool(off)
 # Every JSON field the page reads must be one a handler actually produces.
 # [a-zA-Z_]+ on both sides: a field with an underscore in it must be findable
 # where it is produced as well as where it is used.
-made = set(re.findall(r'\\"([a-zA-Z_]+)\\":', api))
-used = set(re.findall(r'\bd\.([a-zA-Z_]+)', html)) - {"lines", "seq"}
+made = set(re.findall(r'\\"([a-zA-Z_][a-zA-Z0-9_]*)\\":', api))
+used = set(re.findall(r'\bd\.([a-zA-Z_][a-zA-Z0-9_]*)', html)) - {"lines", "seq"}
 gap  = sorted(f for f in used if f not in made)
 print("  %s %d JSON fields all produced by a handler%s" %
       ("ok  " if not gap else "FAIL", len(used),

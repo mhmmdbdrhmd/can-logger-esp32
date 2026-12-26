@@ -95,10 +95,12 @@ CPP
 
 echo
 echo "=== the page (DOM ids, JSON fields, JS syntax) ==="
-python3 - "$src/webpage.cpp" "$src/webui.cpp" "$src/config.h" <<'PAGECHECK' || fail=1
+python3 - "$src/webpage.cpp" "$src/webui.cpp" "$src/config.h" "$src/sdo_job.cpp" <<'PAGECHECK' || fail=1
 import re, subprocess, sys, shutil, tempfile, os
 page = open(sys.argv[1]).read()
-api  = open(sys.argv[2]).read()
+# Every source that builds a JSON reply, not just the one that holds most
+# of them: a field produced elsewhere is still a field a handler produces.
+api  = "".join(open(p).read() for p in sys.argv[2:] if p.endswith(('.cpp', '.h')))
 conf = open(sys.argv[3]).read()
 
 # The page is several PROGMEM chunks that the root handler concatenates. The

@@ -9,6 +9,7 @@
 #include "dashstore.h"
 #include "cantx.h"
 #include "canopen_boot.h"
+#include "sdo_job.h"
 #include "webpage.h"
 #include "webpage_gz.h"
 #include "mem.h"
@@ -1755,6 +1756,59 @@ static void handleTxCyclic() {
   sendJson(j);
 }
 
+
+#if CANOPEN_BOOT_ENABLE && SDO_TOOL_ENABLE
+/* ---- the SDO tool ------------------------------------------------------- *
+ * Three endpoints and no device knowledge: read an object, write an object,
+ * read a node's TPDO mapping. What any particular device needs written is the
+ * operator's business and /canopen.txt's, not this firmware's. */
+static void sdoAnswer(const char *why) {
+  if (why) {
+    String j = "{\"ok\":0,\"err\":\"";
+    j += why; j += "\"}";
+    s_srv->send(409, "application/json", j);
+  } else {
+    s_srv->send(200, "application/json", "{\"ok\":1}");
+  }
+}
+
+static uint32_t argNum(const char *name, uint32_t dflt) {
+  if (!s_srv->hasArg(name)) return dflt;
+  return (uint32_t)strtoul(s_srv->arg(name).c_str(), nullptr, 0);
+}
+
+static void handleSdo() {
+  static String j;
+  j = "";
+  sdoJson(j);
+  s_srv->sendHeader("Cache-Control", "no-store");
+  sendJson(j);
+}
+
+static void handleSdoRead() {
+  sdoAnswer(sdoStartRead((uint8_t)argNum("node", 0),
+                         (uint16_t)argNum("index", 0),
+                         (uint8_t)argNum("sub", 0)));
+}
+
+static void handleSdoWrite() {
+  /* Armed like any other write to the bus. The arm gate exists so a stray tap
+   * on a phone cannot change a device, and an SDO write changes one for good -
+   * it can be stored in the node's own memory. */
+  if (!txArmed()) { sdoAnswer("arm the Send tab first"); return; }
+  sdoAnswer(sdoStartWrite((uint8_t)argNum("node", 0),
+                          (uint16_t)argNum("index", 0),
+                          (uint8_t)argNum("sub", 0),
+                          (uint8_t)argNum("len", 0),
+                          argNum("value", 0)));
+}
+
+static void handleSdoMapping() {
+  sdoAnswer(sdoStartMapping((uint8_t)argNum("node", 0),
+                            (uint8_t)argNum("count", SDO_TPDO_MAX)));
+}
+#endif
+
 /* WHEN the heap bottoms out, and doing what. heapMin alone is a lifetime
  * figure with no timestamp: the 8 h run of v2.1.14 ended with 2.5 KB free at
  * a moment nothing could name. Each new low (1 KB steps, below 20 KB) is now a
@@ -1832,6 +1886,12 @@ void webBegin() {
   s_srv->on("/api/reboot", HTTP_POST, []() { heapTracked("/api/reboot", handleReboot); });
 
   s_srv->on("/api/dash", HTTP_GET, []() { heapTracked("/api/dash", handleDash); });
+#if CANOPEN_BOOT_ENABLE && SDO_TOOL_ENABLE
+  s_srv->on("/api/sdo", HTTP_GET, []() { heapTracked("/api/sdo", handleSdo); });
+  s_srv->on("/api/sdo/read", HTTP_POST, []() { heapTracked("/api/sdo/read", handleSdoRead); });
+  s_srv->on("/api/sdo/write", HTTP_POST, []() { heapTracked("/api/sdo/write", handleSdoWrite); });
+  s_srv->on("/api/sdo/mapping", HTTP_POST, []() { heapTracked("/api/sdo/mapping", handleSdoMapping); });
+#endif
   s_srv->on("/api/dash/cfg", HTTP_GET, []() { heapTracked("/api/dash/cfg", handleDashCfgGet); });
   s_srv->on("/api/dash/cfg", HTTP_POST, []() { heapTracked("/api/dash/cfg", handleDashCfgPost); });
   s_srv->on("/api/signals", HTTP_GET, []() { heapTracked("/api/signals", handleSignals); });

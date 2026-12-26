@@ -571,6 +571,7 @@ static const char PAGE_2[] PROGMEM = R"HTML(
     <button data-tab="dash" class="on">Dashboard</button>
     <button data-tab="bus">Bus</button>
     <button data-tab="send">Send</button>
+    <button data-tab="sdo">SDO</button>
     <button data-tab="log">Log</button>
   </div>
   <!-- One button per bus, rather than one that follows whichever controller
@@ -804,6 +805,52 @@ static const char PAGE_2[] PROGMEM = R"HTML(
 </section>
 
 <!-- ==================== LOG ==================== -->
+<!-- ==================== SDO ==================== -->
+<section id="v_sdo" hidden>
+  <div class="card">
+    <h2>CANopen object dictionary</h2>
+    <div class="sub">Read or write one object on any node, or ask a node what
+      it has mapped into its TPDOs. Reading is harmless and allowed at any
+      time. <b>Writing changes the device</b> - it is refused while recording,
+      and needs the Send tab armed, because some objects are stored in the
+      node's own memory and outlive a power cycle.</div>
+
+    <div class="fields" style="margin-top:12px">
+      <div><label for="sd_node">Node</label>
+           <input id="sd_node" type="number" min="1" max="127" value="1"></div>
+      <div><label for="sd_ix">Index</label>
+           <input id="sd_ix" value="0x1017"></div>
+      <div><label for="sd_sub">Sub</label>
+           <input id="sd_sub" value="0"></div>
+      <div><label for="sd_len">Bytes</label>
+           <select id="sd_len">
+             <option value="1">1</option><option value="2" selected>2</option>
+             <option value="3">3</option><option value="4">4</option>
+           </select></div>
+      <div style="grid-column:span 2"><label for="sd_val">Value to write</label>
+           <input id="sd_val" value="0"></div>
+    </div>
+    <div class="sub">Index, sub and value may be hex (0x1017) or decimal.</div>
+
+    <div class="bar" style="margin-top:12px">
+      <button id="sd_read" class="pri">Read</button>
+      <button id="sd_map">Read TPDO mapping</button>
+      <div class="spacer"></div>
+      <button id="sd_write" class="warn">Write to node</button>
+    </div>
+
+    <div id="sd_out" class="sub" style="margin-top:12px">Nothing read yet.</div>
+    <div id="sd_dbc" hidden>
+      <h4>Frame-map lines for what this node sends</h4>
+      <div class="sub">Generated from the mapping the node reported. Paste into
+        your <code>.dbc</code> and give the signals names that mean something -
+        these are only the shape.</div>
+      <textarea id="sd_dbctext" rows="10" readonly
+                style="width:100%;margin-top:8px;font-family:monospace"></textarea>
+    </div>
+  </div>
+</section>
+
 <section id="v_log" hidden>
   <div class="card"><h2>Live Log</h2><div id="term"></div></div>
 </section>
@@ -1655,7 +1702,7 @@ function setDot(id, cls){ q(id).className = 'dot ' + cls; }
  * carries the health counters as well as the cell values - the two big tables
  * that make /api/status expensive are only on the Bus tab, which is the only
  * tab that shows them.                                                      */
-var TABS = ['dash','bus','send','log'];
+var TABS = ['dash','bus','send','sdo','log'];
 function showTab(name){
   if(TABS.indexOf(name) < 0) name = 'dash';
   TAB = name;
@@ -2419,6 +2466,144 @@ function cellFromSignal(ref, s){
     warn: null, crit: null, lowbad: 0
   };
 }
+</script>
+)HTML";
+
+/* ==========================================================================
+ *  PART 4b - the SDO tool.
+ *
+ *  Three primitives and no device knowledge: read an object, write an object,
+ *  read a node's TPDO mapping. Everything a particular device needs is a
+ *  sequence somebody writes into /canopen.txt; what belongs here is only what
+ *  is the same on every CANopen node.
+ * ======================================================================== */
+static const char PAGE_4B[] PROGMEM = R"HTML(<script>
+var SDOPOLL = null;
+
+function sdNum(id, dflt){
+  var t = (q(id).value || '').trim();
+  if(!t) return dflt;
+  var v = parseInt(t, t.slice(0,2).toLowerCase() === '0x' ? 16 : 10);
+  return isFinite(v) ? v : dflt;
+}
+function hex(v, w){
+  var t = (v >>> 0).toString(16).toUpperCase();
+  while(t.length < (w || 0)) t = '0' + t;
+  return '0x' + t;
+}
+
+/* CiA 301 abort codes worth naming. The rest are shown as the code, because
+   the code IS the diagnosis and inventing prose for it would lose it. */
+function abortText(a){
+  if(a === 0x05040001) return 'the node did not recognise the command';
+  if(a === 0x06010002) return 'read-only';
+  if(a === 0x06020000) return 'no such object';
+  if(a === 0x06090011) return 'no such sub-index';
+  if((a & 0xFFFFFFF0) === 0x06070010) return 'wrong length for that object';
+  if(a === 0x08000020) return 'the node refused it in its current state';
+  return hex(a, 8);
+}
+
+function sdShow(d){
+  var out = q('sd_out');
+  if(d.busy){ out.textContent = 'working... ' + d.done + ' of ' + d.steps; return; }
+  if(!d.steps){ out.textContent = 'Nothing read yet.'; return; }
+
+  var lines = [];
+  d.r.forEach(function(e){
+    var what = hex(e.ix, 4) + ':' + hex(e.sub, 2).slice(2);
+    if(e.st === 1)      lines.push(what + '  =  ' + e.v + '   (' + hex(e.v) + ')');
+    else if(e.st === 2) lines.push(what + '  refused: ' + abortText(e.abort));
+    else                lines.push(what + '  no answer');
+  });
+  out.innerHTML = '<pre style="margin:0;white-space:pre-wrap">'
+                + esc(lines.join('\n')) + '</pre>';
+  if(d.kind === 2) sdBuildDbc(d);
+}
+
+/* What the node said it sends, as frame-map lines. The signal names are
+   positional on purpose: only the device's documentation knows what the
+   objects mean, and a made-up name that looks meaningful is worse than one
+   that obviously is not. */
+function sdBuildDbc(d){
+  var by = {};
+  d.r.forEach(function(e){
+    if(e.st !== 1) return;
+    var n = (e.ix & 0xFF);
+    if(e.ix >= 0x1800 && e.ix <= 0x18FF){
+      by[n] = by[n] || {map:[]};
+      if(e.sub === 1) by[n].cob = e.v;
+    } else if(e.ix >= 0x1A00 && e.ix <= 0x1AFF){
+      by[n] = by[n] || {map:[]};
+      if(e.sub === 0) by[n].count = e.v;
+      else if(e.sub >= 1 && e.v) by[n].map[e.sub - 1] = e.v;
+    }
+  });
+
+  var txt = [];
+  Object.keys(by).sort(function(a,b){ return a - b; }).forEach(function(n){
+    var t = by[n];
+    /* Bit 31 set means the TPDO is disabled; nothing is sent, so nothing to
+       describe. */
+    if(t.cob === undefined || (t.cob & 0x80000000)) return;
+    var id = t.cob & 0x7FF, bit = 0, sigs = [];
+    (t.map || []).slice(0, t.count === undefined ? 8 : t.count)
+      .forEach(function(w){
+        if(!w) return;
+        var ix = (w >>> 16) & 0xFFFF, sub = (w >>> 8) & 0xFF, bits = w & 0xFF;
+        if(!bits) return;
+        sigs.push(' SG_ N' + d.node + '_TPDO' + (+n + 1) + '_'
+                  + hex(ix, 4).slice(2) + '_' + hex(sub, 2).slice(2)
+                  + ' : ' + bit + '|' + bits + '@1+ (1,0) [0|0] "" Vector__XXX');
+        bit += bits;
+      });
+    if(!sigs.length) return;
+    txt.push('BO_ ' + id + ' N' + d.node + '_TPDO' + (+n + 1) + ': '
+             + Math.ceil(bit / 8) + ' Vector__XXX');
+    txt.push(sigs.join('\n'));
+    txt.push('');
+  });
+
+  q('sd_dbc').hidden = txt.length === 0;
+  q('sd_dbctext').value = txt.join('\n');
+}
+
+function sdPoll(){
+  fetch('/api/sdo').then(function(r){ return r.json(); }).then(function(d){
+    sdShow(d);
+    if(!d.busy && SDOPOLL){ clearInterval(SDOPOLL); SDOPOLL = null; }
+  }).catch(function(){});
+}
+function sdWatch(){
+  if(SDOPOLL) clearInterval(SDOPOLL);
+  SDOPOLL = setInterval(sdPoll, 400);
+  sdPoll();
+}
+function sdSend(url, args){
+  q('sd_dbc').hidden = true;
+  postForm(url, args).then(function(r){ return r.json(); }).then(function(d){
+    if(!d.ok){ toast('Not started', d.err || 'refused', 'bad'); return; }
+    sdWatch();
+  }).catch(function(){ toast('Not started', 'the logger did not answer', 'bad'); });
+}
+
+q('sd_read').onclick = function(){
+  sdSend('/api/sdo/read', {node:sdNum('sd_node',1), index:sdNum('sd_ix',0),
+                           sub:sdNum('sd_sub',0)});
+};
+q('sd_map').onclick = function(){
+  sdSend('/api/sdo/mapping', {node:sdNum('sd_node',1), count:4});
+};
+q('sd_write').onclick = function(){
+  var n = sdNum('sd_node',1), ix = sdNum('sd_ix',0), sb = sdNum('sd_sub',0);
+  if(!confirm('Write ' + sdNum('sd_val',0) + ' to ' + hex(ix,4) + ':'
+              + hex(sb,2).slice(2) + ' on node ' + n + '?\n\n'
+              + 'This changes the device, and some objects are stored in the '
+              + 'node\'s own memory and survive a power cycle.')) return;
+  sdSend('/api/sdo/write', {node:n, index:ix, sub:sb,
+                            len:parseInt(q('sd_len').value,10),
+                            value:sdNum('sd_val',0)});
+};
 </script>
 )HTML";
 
@@ -4704,6 +4889,6 @@ setInterval(sendClock, 600000);
  *  The parts, in order.
  * ======================================================================== */
 const char *const PAGE_PARTS[] = {
-  PAGE_1, PAGE_2, PAGE_3, PAGE_4, PAGE_5
+  PAGE_1, PAGE_2, PAGE_3, PAGE_4, PAGE_4B, PAGE_5
 };
 const uint8_t PAGE_PART_COUNT = sizeof(PAGE_PARTS) / sizeof(PAGE_PARTS[0]);

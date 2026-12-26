@@ -71,6 +71,7 @@
 #include "dashstore.h"
 #include "cantx.h"
 #include "canopen_boot.h"
+#include "sdo_job.h"
 #include "drvlog.h"
 #include "psram.h"
 #include "mem.h"
@@ -444,6 +445,7 @@ static void IRAM_ATTR deliverFrame(uint8_t b, CanFrame &f) {
   BusHealth &h = g_rec.bus[b];
   f.bus = b;
   coBootObserve(f);
+  if (sdoBusy()) sdoObserve(f);
   h.framesRx++;
   h.lastFrameMs = millis();
   h.rxBits += (f.ext ? 67u : 47u) + 8u * f.len
@@ -523,6 +525,7 @@ static void IRAM_ATTR drainFrames() {
        * on heartbeats and SDO replies that arrive here and nowhere else, and
        * it must see them whether or not the queue below has room. */
       coBootObserve(f);
+  if (sdoBusy()) sdoObserve(f);
     
       h.framesRx++;
       h.lastFrameMs = millis();
@@ -826,6 +829,8 @@ static void IRAM_ATTR canTaskFn(void *arg) {
     if (s_enabled[CANOPEN_BOOT_BUS] && g_rec.bus[CANOPEN_BOOT_BUS].present) {
       canStep(5);   /* CANopen bring-up */
       coBootService(*s_can[CANOPEN_BOOT_BUS], CANOPEN_BOOT_BUS);
+      canStep(6);
+      sdoService(*s_can[CANOPEN_BOOT_BUS], CANOPEN_BOOT_BUS);
       /* The Sensor tab's read or re-configuration. Same rules, same task:
        * one frame per pass at most. */
     }

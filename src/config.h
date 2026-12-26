@@ -1143,6 +1143,16 @@
  * bring-up does not run, whatever the switch above says. */
 #define CANOPEN_CFG_PATH        "/canopen.txt"
 
+/* The SDO tool on the Sensor tab: read or write any object of any node,
+ * and read back what a node has mapped into its TPDOs. Writing is refused
+ * while recording. 0 removes the endpoints and the tab from the build. */
+#ifndef SDO_TOOL_ENABLE
+#define SDO_TOOL_ENABLE         1
+#endif
+/* TPDOs the mapping read asks about. CiA 301 defines four; a device may
+ * have more, and reading one that is not there costs one abort. */
+#define SDO_TPDO_MAX            4
+
 /* Which controller the devices are on. 0 = CAN1. */
 #ifndef CANOPEN_BOOT_BUS
 #define CANOPEN_BOOT_BUS        0

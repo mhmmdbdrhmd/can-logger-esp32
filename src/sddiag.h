@@ -35,3 +35,6 @@ extern SdDiagStats g_sdDiag;
 
 /* true when the mounted card's write path now runs through here. */
 bool sddiagInstall(SPIClass &spi, uint32_t hz);
+
+/* The clock the card was actually mounted at (0 before the first mount). */
+uint32_t sddiagClockHz();

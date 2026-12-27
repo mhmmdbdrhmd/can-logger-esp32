@@ -1237,6 +1237,14 @@ static void startRecording() {
                      "power-fail pin %d",
            (unsigned)SD_BLOCK_BYTES, (unsigned)SD_SYNC_INTERVAL_MS,
            (unsigned)FRAME_QUEUE_LEN, (int)PIN_POWER_FAIL);
+  /* The mount happens before any recording file exists, so without this the
+   * .log never says that the card fell back to a slower clock. */
+  LOG_FILE(sddiagClockHz() == SD_SPI_HZ ? LVL_INFO : LVL_WARN,
+           "SD card: clock %lu kHz (wanted %lu kHz)%s",
+           (unsigned long)(sddiagClockHz() / 1000UL),
+           (unsigned long)(SD_SPI_HZ / 1000UL),
+           sddiagClockHz() == SD_SPI_HZ ? "" : " - it would not mount at the "
+           "wanted clock: the wiring has little timing margin");
 
   /* Commit the header immediately, so even a recording that is cut short a
    * moment from now leaves a valid, self-describing file behind. */

@@ -175,6 +175,13 @@ const char *sdoStartMapping(uint8_t node, uint8_t count);
 void sdoJson(String &out);
 
 /* ---- what the CAN task and the drain loop call ------------------------- */
+#if CANOPEN_BOOT_ENABLE && SDO_TOOL_ENABLE && !defined(SJ_PURE_ONLY)
 bool sdoBusy();
 void sdoObserve(const CanFrame &f);
 void sdoService(MCP2515 &can, uint8_t bus);
+#else
+/* No tool (or no bring-up to share the channel with): never busy, nothing to do. */
+static inline bool sdoBusy() { return false; }
+static inline void sdoObserve(const CanFrame &) {}
+static inline void sdoService(MCP2515 &, uint8_t) {}
+#endif

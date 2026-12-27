@@ -465,7 +465,7 @@ size_t metaJson(char *buf, size_t cap, const char *csvName, const char *logName,
 
   if (!mAppend(buf, cap, &n,
       "  \"columns\": [\n"
-      "    { \"name\": \"t_us\",   \"unit\": \"us\", \"zero\": \"start of this file\",\n"
+      "    { \"name\": \"t_us\",   \"unit\": \"us\", \"zero\": \"start of the recording - the .log line CSV time base gives its uptime\",\n"
       "      \"desc\": \"arrival time, captured in the CAN interrupt; one clock "
       "for both buses\" },\n"
       "    { \"name\": \"bus\",    \"desc\": \"which CAN bus the frame arrived "

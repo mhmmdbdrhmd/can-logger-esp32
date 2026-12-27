@@ -1,5 +1,37 @@
 # Changelog
 
+## v2.2.3 — restore the patched SD driver and three other fixes lost in the v2.2 merge
+
+v2.2.x recorded an occasional `token error [13] 0x23` on the SD card (2 in
+5 h; recovered, no data lost). Earlier versions never did. The v2.2 tree had
+been assembled without `platformio/lib/`, so it built against the stock
+Arduino SD driver. That driver deselects the card right after "Stop Tran" of
+a multi-block write and asks for the card's status while the card is still
+busy, and now and then reads garbage for an answer.
+
+- `platformio/lib/SD`: the patched driver is back. `sdStop` clocks the Nbr
+  byte and waits out busy before deselecting, as the SD spec requires; the
+  status check is retried; a CRC-rejected block (data response `0x0B`) is
+  resent. The same wait was later merged into arduino-esp32 (PR #12979).
+  Stress test, same board and card, ~170 multi-block writes/s: stock driver
+  11 status errors in 60 122 writes, patched driver 0 in 60 277.
+- `platformio/lib/WebServer`: client wait times cut from 5 s to 2 s, so a
+  client that stops reading cannot hold the web server for long.
+- `platformio.ini`: `-DWIFI_RX_WRAP=1 -Wl,--wrap=esp_wifi_init` are back,
+  capping the Wi-Fi receive buffers (`WIFI_DYN_RX_BUFS`).
+- The CANopen bring-up stands aside again while the SDO tool owns the
+  channel, and its watchdog does not count that silence. Two masters on one
+  SDO channel take each other's replies.
+- A listen-only bus at the wrong bit rate finds the right one at run time
+  again: three seconds of receive errors switch 500 <-> 250 kbit/s, five
+  clean seconds lock it, and the noise counted at the wrong rate is cleared.
+  The boot-time search (`CANn_AUTODETECT`) needs traffic at boot; this does
+  not.
+- `.meta`: `t_us` is described as counting from the start of the recording,
+  which is what it does - also in the continuation files after 4 GB.
+- The `.log` states the SD clock the card actually mounted at.
+- `CANOPEN_BOOT_ENABLE 0` builds again.
+
 ## v2.2.2 — say why the SD card refused a write, and retry it properly
 
 A recording logged one failed SD write and recovered it, with no reason

@@ -244,3 +244,5 @@ bool sddiagInstall(SPIClass &spi, uint32_t hz) {
                               : "");
   return true;
 }
+
+uint32_t sddiagClockHz() { return s_hz; }

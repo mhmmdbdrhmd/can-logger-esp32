@@ -565,6 +565,96 @@ static void canBusyHook(void *ctx) {
   drainFrames();
 }
 
+/* ---- listen-only bit-rate fallback, at run time --------------------------
+ *
+ * The boot search above (CANn_AUTODETECT) needs traffic at boot. A machine
+ * started after the logger has none, and the bus is then opened at the
+ * config.h rate whatever it really is. At the wrong bit rate a listen-only
+ * MCP2515 with its filters open does NOT go quiet: it hands over garbage -
+ * measured on the bench, a 250 kbit/s bus read at 500: ~720 "frames"/s with
+ * random identifiers, the receive buffers overflowing, and the error flags
+ * (MERRF/ERRIF, counted in canRxErrs) set on ~72 passes a second. At the
+ * right rate that counter is ~0. So the error rate decides, not the frame
+ * count: AUTOBR_ERR_SECS seconds in a row with >= AUTOBR_ERR_PER_S -> try the
+ * other common rate (500 <-> 250). Five clean seconds with frames lock the
+ * rate for good, so a bus that later goes quiet (ignition off) or has the odd
+ * real error is never touched. Listen-only buses only: the controller
+ * transmits nothing, not even an ACK or an error flag, so trying a rate is
+ * invisible to the machine. Every switch is logged. */
+#ifndef AUTOBR_ERR_SECS
+#define AUTOBR_ERR_SECS  3
+#endif
+#ifndef AUTOBR_MAX_TRIES
+#define AUTOBR_MAX_TRIES 8
+#endif
+#ifndef AUTOBR_ERR_PER_S
+#define AUTOBR_ERR_PER_S 20
+#endif
+static void autoBitrateService() {
+  static uint32_t last = 0;
+  const uint32_t now = millis();
+  if (now - last < 1000) return;
+  last = now;
+  static bool     locked[CAN_BUSES]   = { false, false };
+  static uint32_t frames0[CAN_BUSES]  = { 0, 0 };
+  static uint32_t errs0[CAN_BUSES]    = { 0, 0 };
+  static uint8_t  errSecs[CAN_BUSES]  = { 0, 0 };
+  static uint8_t  tries[CAN_BUSES]    = { 0, 0 };
+  static uint8_t  goodSecs[CAN_BUSES] = { 0, 0 };
+  for (uint8_t b = 0; b < CAN_BUSES; b++) {
+    if (!s_listen[b] || !s_enabled[b] || !g_rec.bus[b].present || locked[b]) continue;
+    BusHealth &h = g_rec.bus[b];
+    const uint32_t fr = h.framesRx, er = h.canRxErrs;   /* not TXnIF: see canRxErrs */
+    const uint32_t dErr = (er >= errs0[b]) ? er - errs0[b] : 0;
+    const bool gotFrames = fr != frames0[b];
+    frames0[b] = fr; errs0[b] = er;
+    goodSecs[b] = (gotFrames && dErr <= 2) ? (uint8_t)(goodSecs[b] + 1) : 0;
+    if (goodSecs[b] >= 5) {
+      locked[b] = true;
+      if (tries[b]) {
+        /* What was counted at the wrong rate was never real traffic: garbage
+         * identifiers in the Bus tab's table and "lost" frames that were
+         * overflowing noise. Logged, then cleared, so the counters describe
+         * the bus as it really is. The garbage rows stay in the CSV, before
+         * this line's timestamp. */
+        LOG_LIVE(LVL_WARN, "CAN%u: clearing what the wrong rate produced - %lu overflow "
+                           "frame(s) of noise and the identifier table",
+                 (unsigned)(b + 1), (unsigned long)h.canOvfFramesMin);
+        h.canOvfFramesMin = 0;
+        h.canOvfEvents    = 0;
+        busReset(g_bus[b]);
+        /* The rate is now a measurement, not an assumption - and the next
+         * file's .meta says so. */
+        h.autoDetect = true;
+        h.autoFound  = true;
+      }
+      LOG_LIVE(tries[b] ? LVL_WARN : LVL_INFO,
+               "CAN%u: clean frames at %u kbit/s - bit rate confirmed and kept%s",
+               (unsigned)(b + 1), (unsigned)h.bitrateKbps,
+               tries[b] ? " (NOT the configured rate - set it in config.h)" : "");
+      continue;
+    }
+    errSecs[b] = (dErr >= AUTOBR_ERR_PER_S) ? (uint8_t)(errSecs[b] + 1) : 0;
+    if (errSecs[b] < AUTOBR_ERR_SECS || tries[b] >= AUTOBR_MAX_TRIES) continue;
+    errSecs[b] = 0;
+    tries[b]++;
+    const uint16_t from = (uint16_t)h.bitrateKbps;
+    const uint16_t to   = (from == 500) ? 250 : 500;
+    canDetach(b);
+    const bool ok = s_can[b]->rebitrate(to, s_crystal[b], true);
+    canAttach(b);
+    if (ok) { h.bitrateKbps = to; s_bitrate[b] = to; }
+    goodSecs[b] = 0;
+    LOG_LIVE(LVL_ERROR, "CAN%u: receive errors every pass for %u s at %u kbit/s "
+                        "- %s %u kbit/s (try %u of %u; listen-only, invisible to the bus) "
+                        "[%lu err/s, flags 0x%02X, EFLG 0x%02X]",
+             (unsigned)(b + 1), (unsigned)AUTOBR_ERR_SECS, (unsigned)from,
+             ok ? "now trying" : "COULD NOT switch to", (unsigned)to,
+             (unsigned)tries[b], (unsigned)AUTOBR_MAX_TRIES,
+             (unsigned long)dErr, (unsigned)h.canIntfLast, (unsigned)h.canOvfEflg);
+  }
+}
+
 /* ---- CAN reader task ---------------------------------------------------- */
 static uint32_t s_prevTxUs = 0;   /* last pass's transmit time - see ovfPrevTxUs */
 
@@ -821,6 +911,7 @@ static void IRAM_ATTR canTaskFn(void *arg) {
     }
     canStep(2);
     drainFrames();
+    autoBitrateService();   /* listen-only buses: find the bit rate - see above */
 
     /* And the one thing that talks without being asked. In this task for the
      * same reason every other transmit is: it is the only task that touches a

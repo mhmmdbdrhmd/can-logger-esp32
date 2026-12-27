@@ -395,6 +395,7 @@ const char *coBootNoteText(uint8_t note) {
 
 #include "logger.h"
 #include "recorder.h"
+#include "sdo_job.h"
 
 
 /* ---- /canopen.txt -------------------------------------------------------
@@ -648,10 +649,14 @@ void coBootService(MCP2515 &can, uint8_t bus) {
                (unsigned long)waited);
   }
 
-  /* When the SDO tool arrives it will share this channel, and this is where
-   * the bring-up has to stand aside for it: two masters on one channel take
-   * each other's replies, and a node being re-configured sends no PDOs, which
-   * is not the silence the watchdog exists to catch. */
+  /* The SDO tool has the channel. Stand aside entirely - two masters on one
+   * channel take each other's replies - and keep the watchdog from counting
+   * the silence: a node being re-configured sends no PDOs, and that is not
+   * the fault the watchdog is there for. */
+  if (sdoBusy()) {
+    s_boot.lastPdoMs = millis();
+    return;
+  }
 
   /* One step per pass, not a loop. A pass happens at least every 20 ms and the
    * shortest gap in the sequence is 20 ms, so nothing is ever late enough to
@@ -703,4 +708,7 @@ void coBootRestart() {
   LOG_LIVE(LVL_INFO, "CANopen bring-up restarted - the sensor was reset");
 }
 
+#else
+/* Bring-up compiled out: there is no sequence to load. */
+bool coBootLoad(const char *) { return false; }
 #endif /* CANOPEN_BOOT_ENABLE */

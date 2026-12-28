@@ -462,7 +462,7 @@ and Windows all send the same bytes, so the same two commands do it everywhere:
 
 ```bash
 pip install esptool
-python3 tools/flash.py --image dual-can-logger-esp32-v2.0.3-4mb-merged.bin
+python3 tools/flash.py --image can-logger-esp32-v2.2.3-4mb-merged.bin
 ```
 
 It finds the board itself, and says what to try if the chip never enters

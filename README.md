@@ -248,6 +248,18 @@ rate the bus confirmed, `250 kbit/s assumed` is a search that decoded nothing
 and fell back to `config.h`. Only the second is a reason to go and look at
 `CAN<n>_BITRATE_KBPS`.
 
+**On a listen-only bus there is also a run-time fallback, with no setting.**
+The boot search needs traffic at boot, and a machine started after the logger
+has none. So a listen-only bus is also watched while it records. At the wrong
+bit rate the controller does not go quiet: it reports a receive error on almost
+every pass. Three seconds of that switch the bus between 500 and 250 kbit/s, and
+five clean seconds with frames lock the rate for good. What was counted at the
+wrong rate (overflow "losses", garbage identifiers) is then cleared, and the
+log says so. The garbage rows stay in the CSV, before that log line. Because
+the controller transmits nothing in listen-only mode, trying a rate is
+invisible to the bus. A bus in normal mode is never switched, since there a
+wrong guess would put error frames on the wire.
+
 ---
 
 ## 3. The frame maps (`/frames.dbc`, `/frames2.dbc`)
@@ -518,6 +530,18 @@ settings that otherwise break the build, and what to do about
 part of this project (`src/mcp2515.cpp`) so the interrupt path is fully under
 our control.
 
+> **The PlatformIO build and the release image are the recommended ones.**
+> PlatformIO compiles patched copies of two core libraries from
+> `platformio/lib/`, and the Arduino IDE does not pick those up:
+> - `SD`: waits for the card to finish a multi-block write before asking for
+>   its status. The stock driver asks too early and occasionally reads garbage,
+>   which shows up in the log as `token error [13] 0x23`. That write is
+>   recovered, but it should not happen at all. The same fix is in
+>   arduino-esp32 3.3.13 and later.
+> - `WebServer`: client waits of 2 s instead of 5 s.
+>
+> See `platformio/lib/*/PATCHED.md`.
+
 > The `.ino` is a deliberate four-line wrapper around `app.cpp`. The Arduino IDE
 > auto-generates prototypes for functions it finds in a `.ino`, which strips
 > `IRAM_ATTR` off the CAN interrupt handler and silently moves it into flash —
@@ -586,7 +610,7 @@ message name, and nothing else changes — see
 
 | Column | Meaning |
 |---|---|
-| `t_us` | Recorder clock, µs, **starting at 0 for every file**. Captured inside the CAN interrupt, so it is the arrival time on the wire — not the time the row happened to be formatted. **One clock for both buses**, so CAN1 and CAN2 rows are directly comparable. |
+| `t_us` | Recorder clock, µs, **starting at 0 when the recording starts**. A continuation file after 4 GB keeps counting, so the files of one recording join without an offset. Captured inside the CAN interrupt, so it is the arrival time on the wire — not the time the row happened to be formatted. **One clock for both buses**, so CAN1 and CAN2 rows are directly comparable. |
 | `bus` | Which CAN bus the frame arrived on: `1` or `2`. Counts from one, matching the wiring diagram and the labels on the case. |
 | `id` | Identifier. An 11-bit id prints short (`0x100`); a 29-bit id always prints eight digits (`0x00000100`). That is not cosmetic — the two are different frames, and the width is what tells them apart. |
 | `name` | Message name from **that bus's** DBC, or the CANopen function. Empty for an identifier nothing described. |
@@ -2018,6 +2042,7 @@ Plus the pin map, task priorities and cores, and the Wi-Fi fallbacks.
 | `NO CAN TRAFFIC ON EITHER BUS` | Both wrong at once is usually the shared wiring: SCK/MISO/MOSI, or 3V3. |
 | `NO CAN TRAFFIC` on one bus only | Wrong `CAN1_CRYSTAL_MHZ` / `CAN2_CRYSTAL_MHZ` for **that** module (8 vs 16), wrong bit rate for that bus, or that bus's CAN_H/CAN_L swapped. Two modules from one order can carry different crystals. Set `CAN<n>_AUTODETECT 1` and let it find the rate — see [Finding the bit rate itself](#finding-the-bit-rate-itself). |
 | `CAN2 bit rate not detected` (or CAN1) | Detection heard nothing decodable at any rate. Usually there is simply no traffic — a quiet bus looks exactly like a wrong bit rate — so check a node is talking before doubting the rate. Wiring and the crystal are the other two. The `config.h` values are used meanwhile. |
+| `receive errors every pass for 3 s at 500 kbit/s - now trying 250 kbit/s` | A listen-only bus is set to the wrong bit rate. It switches by itself and logs `bit rate confirmed and kept (NOT the configured rate)` once it reads clean frames. Set `CAN<n>_BITRATE_KBPS` to the confirmed rate so the next boot starts right. |
 | `decoded only with a 16 MHz crystal, not the 8 MHz in config.h` | The bus reads fine, but the reported rate is scaled: a crystal and a bit rate multiply. Fix `CAN<n>_CRYSTAL_MHZ` to the crystal actually on that module and the rate in the log becomes the real one. |
 | `There is no pin marked D17` | Correct — that DevKit labels UART2 by function. CAN2's INT goes to the pin silkscreened **TX2**. |
 | `CAN2 INTERRUPT NOT FIRING` (or CAN1) | That bus's INT wire. Frames still arrive on the 20 ms fallback poll, which caps at ~100 frames/s — so this looks like "it works but slowly", which is why it is called out by name. |
@@ -2374,7 +2399,7 @@ documented rather than hidden, but it is the thing to know.
   thresholds, so the condition language mostly exists; what is missing is
   recording into a ring instead of straight through. This is how you catch an
   intermittent fault without a 1.5 GB file.
-- **Wall-clock time.** `t_us` starts at zero every file, on purpose, because
+- **Wall-clock time.** `t_us` starts at zero every recording, on purpose, because
   there is no RTC. An RTC module or a GPS PPS input would let the header carry a
   real start timestamp — which is what you need to line a recording up against
   anything else that was logging at the time.
